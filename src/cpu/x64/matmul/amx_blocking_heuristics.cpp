@@ -126,11 +126,8 @@ bool matmul_amx_blocking_params_macro_t::is_supported(
             || bm_conf_utils.check_is_plain(bgmmc.src_tag);
 
     // WA: For blocked B layouts, only allow 32n blocking for AMX macro heuristics.
-    // bool b_tag_ok = bm_conf_utils.is_any_B_layout()
-    //         || bm_conf_utils.check_b_layout_blocked_32_by_n(bgmmc.wei_tag);
-    bool b_tag_ok = IMPLICATION(
-            !bm_conf_utils.check_b_layout_blocked_by_n(bgmmc.wei_tag),
-            bm_conf_utils.check_b_layout_blocked_32_by_n(bgmmc.wei_tag));
+    bool b_tag_ok = bm_conf_utils.is_any_B_layout()
+            || bm_conf_utils.check_b_layout_blocked_32_by_n(bgmmc.wei_tag);
 
     return bgmmc.orig_src_dt == bgmmc.src_dt
             && (bgmmc.orig_wei_dt == bgmmc.wei_dt || bgmmc.is_xf16_fp8)
