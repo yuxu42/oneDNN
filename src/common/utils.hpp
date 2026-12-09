@@ -411,7 +411,8 @@ template <typename T, typename U>
 inline typename remove_reference<T>::type max_div(const T a, const U b) {
     U div = b;
     while (div > 1) {
-        if (a % div == 0) return div;
+        if (a % div == 0)
+            return static_cast<typename remove_reference<T>::type>(div);
         div--;
     }
     return static_cast<typename remove_reference<T>::type>(div);
@@ -433,7 +434,7 @@ inline typename remove_reference<U>::type this_block_size(
     assert(offset < max);
     // TODO (Roma): can't use nstl::max() due to circular dependency... we
     // need to fix this
-    const T block_boundary = offset + block_size;
+    const T block_boundary = offset + static_cast<T>(block_size);
     if (block_boundary > max)
         return max - offset;
     else
@@ -868,9 +869,17 @@ public:
 // Copyright 2005-2014 Daniel James.
 // Distributed under the Boost Software License, Version 1.0. (See accompanying
 // file LICENSE or copy at http://www.boost.org/LICENSE_1_0.txt)
-template <typename T>
+template <typename T,
+        typename std::enable_if<!std::is_enum<T>::value, int>::type = 0>
 inline size_t hash_combine(size_t seed, const T &v) {
     return seed ^= std::hash<T> {}(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+}
+
+template <typename T,
+        typename std::enable_if<std::is_enum<T>::value, int>::type = 0>
+inline size_t hash_combine(size_t seed, const T &v) {
+    using underlying_t = typename std::underlying_type<T>::type;
+    return hash_combine(seed, static_cast<underlying_t>(v));
 }
 
 inline int float2int(float x) {
@@ -926,7 +935,8 @@ public:
 
 inline bool is_native_runtime(runtime_kind_t kind) {
     return utils::one_of(kind, runtime_kind::seq, runtime_kind::omp,
-            runtime_kind::tbb, runtime_kind::threadpool);
+            runtime_kind::tbb, runtime_kind::tbb_auto,
+            runtime_kind::threadpool);
 }
 
 // Convenience wrapper to choose at compile-time between std::unique_ptr's

@@ -31,7 +31,12 @@ std::vector<const void *> prepare_binary_args(const post_ops_t &post_ops,
 
     unsigned idx = first_arg_idx_offset;
     for (const auto &post_op : post_ops.entry_) {
-        if (post_op.is_binary()) {
+        if (post_op.is_depthwise() || post_op.is_quantization()) {
+            // OpenVINO legacy post-ops: one raw rhs pointer, per-field offsets
+            // are stored in the post-op entry.
+            post_ops_binary_rhs_arg_vec.emplace_back(CTX_IN_MEM(const void *,
+                    DNNL_ARG_ATTR_MULTIPLE_POST_OP(idx) | DNNL_ARG_SRC_1));
+        } else if (post_op.is_binary()) {
             auto append_arg = [&](int arg, const memory_desc_t &md) {
                 const auto *base = CTX_IN_MEM(const char *, arg);
                 const memory_desc_wrapper mdw(md);

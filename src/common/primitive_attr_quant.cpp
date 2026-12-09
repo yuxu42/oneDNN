@@ -36,6 +36,21 @@ size_t quant_entry_t::get_hash() const {
                 seed, group_dims_, group_ndims_);
     seed = hash_combine(seed, is_host_scalar_);
     seed = hash_combine(seed, qmode_);
+    // OpenVINO extension fields (scales / zero points with explicit dims).
+    seed = hash_combine(seed, type_);
+    seed = hash_combine(seed, is_set_scale);
+    seed = hash_combine(seed, mask_scale);
+    seed = hash_combine(seed, static_cast<size_t>(data_type_scale));
+    seed = hash_combine(seed, ndims_scale);
+    if (ndims_scale > 0)
+        seed = primitive_hashing::get_array_hash(
+                seed, dims_scale, ndims_scale);
+    seed = hash_combine(seed, is_set_wei);
+    seed = hash_combine(seed, mask_wei);
+    seed = hash_combine(seed, static_cast<size_t>(data_type_wei));
+    seed = hash_combine(seed, ndims_wei);
+    if (ndims_wei > 0)
+        seed = primitive_hashing::get_array_hash(seed, dims_wei, ndims_wei);
     return seed;
 }
 
@@ -61,8 +76,8 @@ quant_entry_t quant_entry_t::deserialize(deserializer_t &d) {
 
 std::string quant_entry_t::get_verbose() const {
     std::string s;
-    s.append(std::to_string(mask_));
-    s.append(":").append(dnnl_dt2str(data_type_));
+    s.append(std::to_string(get_mask()));
+    s.append(":").append(dnnl_dt2str(get_data_type()));
     if (is_host_scalar_) { s.append(":host_scalar"); }
 
     // Dump the optional trailing fields (groups, quantization mode) in backward

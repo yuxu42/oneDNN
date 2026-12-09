@@ -372,6 +372,31 @@ struct memory_desc_wrapper {
             return cublaslt_blocked_desc().size;
         } else if (is_zen_packed_desc()) {
             return zen_packed_desc().size;
+        } else if (is_sparse_desc()) {
+            if (sparse_desc().encoding == sparse_encoding::packed) {
+                // Only  2D tensors are supported at this point.
+                assert(ndims() == 2);
+                // Only OI16i64o4i is supported at this point.
+                // assert(matches_tag(format_tag::OI16i64o4i)); - TODO: enable for sparse packed.
+                const size_t metadata = padded_dims()[0] * padded_dims()[1] / 64
+                        * sizeof(uint64_t);
+                using comp_tile_len_type = int;
+                auto comp_tile_data_size = static_cast<size_t>(
+                        ceil(static_cast<float>(
+                                     padded_dims()[0] * padded_dims()[1])
+                                / (64 * 64 * (64 / sizeof(comp_tile_len_type))))
+                        * 64);
+                return comp_tile_data_size
+                        + (padded_dims()[0] * padded_dims()[1]
+                                * data_type_size())
+                        + metadata + 1000;
+                // todo: [av] why 1000?
+            } else {
+                printf("encoding:%d\n", (int)sparse_desc().encoding),
+                        fflush(stdout);
+                assert(!"unknown sparse encoding");
+                return 0;
+            }
         } else if (is_blocking_desc()) {
             const size_t max_size = span();
 
@@ -382,6 +407,13 @@ struct memory_desc_wrapper {
                 // buffers are properly aligned to their data type.
                 const size_t alignment_in_bytes = 4;
                 data_size = utils::rnd_up(data_size, alignment_in_bytes);
+            }
+            if (data_type() == data_type::u3
+                    && blocking_desc().inner_nblks > 0) {
+                // Vpermb handles 64 bytes (where only 48 bytes are valid for
+                // u3 decode), so padding 64 extra bytes always ensures
+                // boundary safety.
+                data_size += 64;
             }
             return data_size
                     + (include_additional_size ? additional_buffer_size() : 0)
@@ -585,8 +617,9 @@ struct memory_desc_wrapper {
      * following statement might be true: lhs == rhs && !lhs.similar_to(rhs) */
     /* TODO: revise */
     bool similar_to(const memory_desc_wrapper &rhs, bool with_padding = true,
-            bool with_data_type = true, int dim_start = 0, int stride_start = -1,
-            bool use_weak_cmp = false, bool check_off0 = false) const;
+            bool with_data_type = true, int dim_start = 0,
+            bool use_weak_cmp = false, bool check_off0 = false,
+            uint64_t stride_mask = 0xffffffffffffffff) const;
 
     /** returns true if one memory can be reordered to another */
     bool consistent_with(const memory_desc_wrapper &rhs) const;
@@ -768,7 +801,8 @@ private:
 };
 
 inline bool memory_desc_wrapper::similar_to(const memory_desc_wrapper &rhs,
-        bool with_padding, bool with_data_type, int dim_start, int stride_start, bool use_weak_cmp, bool check_off0) const {
+        bool with_padding, bool with_data_type, int dim_start,
+        bool use_weak_cmp, bool check_off0, uint64_t stride_mask) const {
     using namespace utils;
 
     if (one_of(format_kind(), format_kind::undef, format_kind::any))
@@ -778,18 +812,35 @@ inline bool memory_desc_wrapper::similar_to(const memory_desc_wrapper &rhs,
         return false;
 
     const int ds = dim_start;
-    if (stride_start == -1)
-        stride_start = ds;
     const auto &blk = blocking_desc();
     const auto &r_blk = rhs.blocking_desc();
 
     auto custom_cpm = use_weak_cmp ? array_cmp_weak : array_cmp<dnnl_dim_t>;
+    auto cmp_strides = [&]() {
+        if (0xffffffffffffffff == stride_mask) {
+            return custom_cpm(
+                    blk.strides + ds, r_blk.strides + ds, ndims() - ds);
+        } else {
+            for (int i = 0; i < ndims(); ++i) {
+                if (stride_mask & (uint64_t {1} << i)) {
+                    if (blk.strides[i] != r_blk.strides[i]
+                            && IMPLICATION(use_weak_cmp,
+                                    (blk.strides[i] != DNNL_RUNTIME_DIM_VAL
+                                            && r_blk.strides[i]
+                                                    != DNNL_RUNTIME_DIM_VAL))) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
     return ndims() == rhs.ndims() && dim_start <= ndims() /* guard */
             && format_kind() == rhs.format_kind()
             && IMPLICATION(with_data_type, data_type() == rhs.data_type())
             && custom_cpm(dims() + ds, rhs.dims() + ds, ndims() - ds)
-            && custom_cpm(blk.strides + ds, r_blk.strides + ds, ndims() - ds)
-            && blk.inner_nblks == r_blk.inner_nblks
+            && cmp_strides() && blk.inner_nblks == r_blk.inner_nblks
             && array_cmp(blk.inner_blks, r_blk.inner_blks, blk.inner_nblks)
             && array_cmp(blk.inner_idxs, r_blk.inner_idxs, blk.inner_nblks)
             && IMPLICATION(with_padding,
