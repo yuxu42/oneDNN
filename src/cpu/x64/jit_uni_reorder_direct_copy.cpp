@@ -277,6 +277,11 @@ status_t jit_uni_reorder_direct_copy_t::pd_t::init(const engine_t *engine,
     const bool is_f64 = utils::one_of(f64, src_dt, dst_dt);
     VDISPATCH_REORDER(!is_f64, VERBOSE_UNSUPPORTED_DT);
 
+    // OpenVINO fork: `bin` (bit packed) is not handled by the io helpers; its
+    // plain copy is done by `simple_reorder_t`.
+    VDISPATCH_REORDER(!utils::one_of(bin, src_dt, dst_dt),
+            VERBOSE_UNSUPPORTED_DT);
+
     const bool is_s64 = utils::one_of(s64, src_dt, dst_dt);
     VDISPATCH_REORDER(!is_s64, VERBOSE_UNSUPPORTED_DT);
 

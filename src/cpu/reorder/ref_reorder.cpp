@@ -97,6 +97,15 @@ status_t ref_reorder_t::pd_t::init(const engine_t *engine,
     VDISPATCH_REORDER(!utils::one_of(output_d.data_type(), f64, s64),
             VERBOSE_UNSUPPORTED_DT);
 
+    // OpenVINO fork: `bin` elements are single bits of a bit-packed buffer, the
+    // generic element-wise loads/stores of this implementation cannot handle
+    // them (they would silently produce garbage). Dedicated implementations
+    // (`simple_reorder_t` fork kernels, `jit_uni_reorder_direct_copy_t`) cover
+    // the supported combinations.
+    VDISPATCH_REORDER(!utils::one_of(bin, input_d.data_type(),
+                              output_d.data_type()),
+            VERBOSE_UNSUPPORTED_DT);
+
     VDISPATCH_REORDER(
             input_d.is_blocking_desc() && !input_d.is_additional_buffer(),
             VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "src");

@@ -45,6 +45,7 @@
 #include "cpu/reorder/ref_reorder.hpp"
 #include "cpu/reorder/simple_reorder.hpp"
 #include "cpu/reorder/simple_sparse_reorder.hpp"
+#include "cpu/reorder/simple_sparse_reorder_v0.hpp"
 #include "cpu/rnn/rnn_reorders.hpp"
 
 namespace dnnl {
@@ -81,6 +82,14 @@ const impl_list_item_t *get_reorder_impl_list(const reorder_desc_t *) {
             CPU_INSTANCE(simple_reorder_t)
 
             CPU_INSTANCE(ref_reorder_t)
+
+            // OpenVINO fork: dense (oi/io) -> sparse packed v0 (OI16i64o4i).
+            // Kept before the upstream sparse reorders: they accept a
+            // different packed layout.
+            CPU_INSTANCE_X64(simple_sparse_reorder_v0_t<f32, format_tag::oi, s8, format_tag::OI16i64o4i, sparse_inputs_order::keep, sparse_spec::reference>)
+            CPU_INSTANCE_X64(simple_sparse_reorder_v0_t<f32, format_tag::io, s8, format_tag::OI16i64o4i, sparse_inputs_order::keep, sparse_spec::reference>)
+            CPU_INSTANCE_X64(simple_sparse_reorder_v0_t<s8, format_tag::oi, s8, format_tag::OI16i64o4i, sparse_inputs_order::keep, sparse_spec::reference>)
+            CPU_INSTANCE_X64(simple_sparse_reorder_v0_t<s8, format_tag::io, s8, format_tag::OI16i64o4i, sparse_inputs_order::keep, sparse_spec::reference>)
 
             CPU_INSTANCE_X64(simple_sparse_reorder_t<f32, impl::format_tag_t, any, s8, impl::format_tag_t, any>)
             CPU_INSTANCE_X64(simple_sparse_reorder_t<s8, impl::format_tag_t, any, s8, impl::format_tag_t, any>)
