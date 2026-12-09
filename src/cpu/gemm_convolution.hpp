@@ -44,9 +44,6 @@ struct gemm_convolution_fwd_t : public primitive_t {
             using namespace data_type;
 
             VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
-            VDISPATCH_CONV(
                     platform::has_optimized_gemm(), VERBOSE_UNSUPPORTED_ISA);
             VDISPATCH_CONV(is_fwd(), VERBOSE_BAD_PROPKIND);
             VDISPATCH_CONV(expect_data_types(f32, f32, f32, f32, f32),
@@ -152,9 +149,6 @@ struct gemm_convolution_bwd_data_t : public primitive_t {
             using namespace dnnl::impl::data_type;
 
             VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
-            VDISPATCH_CONV(
                     platform::has_optimized_gemm(), VERBOSE_UNSUPPORTED_ISA);
             VDISPATCH_CONV(desc()->prop_kind == prop_kind::backward_data,
                     VERBOSE_BAD_PROPKIND);
@@ -210,9 +204,6 @@ struct gemm_convolution_bwd_weights_t : public primitive_t {
         status_t init(const engine_t *engine) {
             using namespace dnnl::impl::data_type;
 
-            VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
             VDISPATCH_CONV(
                     platform::has_optimized_gemm(), VERBOSE_UNSUPPORTED_ISA);
             VDISPATCH_CONV(desc()->prop_kind == prop_kind::backward_weights,
