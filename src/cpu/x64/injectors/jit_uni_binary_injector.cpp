@@ -319,12 +319,15 @@ rhs_arg_static_params_t::rhs_arg_static_params_t(int rhs_dt_helper_vmm_idx,
         const Xbyak::Reg64 &rhs_addr_cache_reg, bool preserve_gpr_helpers,
         bool preserve_vmm_helper, int abi_param_offset, dim_t dst_orig_offset,
         const memory_desc_wrapper &dst_d, int tail_size,
-        const Xbyak::Opmask &tail_opmask, bool use_exact_tail_scalar_bcast)
+        const Xbyak::Opmask &tail_opmask, bool use_exact_tail_scalar_bcast,
+        int rhs_prelu_helper_vmm_idx)
     : rhs_arg_static_params_t(rhs_dt_helper_vmm_idx, rhs_addr_reg,
               rhs_helper_reg, rhs_addr_cache_reg, preserve_gpr_helpers,
               preserve_vmm_helper, abi_param_offset, dst_orig_offset, dst_d,
               tail_size, tail_opmask, use_exact_tail_scalar_bcast,
-              rhs_helper_reg, true /*is_opmask_set*/) {}
+              rhs_helper_reg, true /*is_opmask_set*/) {
+    this->rhs_prelu_helper_vmm_idx = rhs_prelu_helper_vmm_idx;
+}
 
 rhs_arg_static_params_t::rhs_arg_static_params_t(int rhs_dt_helper_vmm_idx,
         const Xbyak::Reg64 &rhs_addr_reg, const Xbyak::Reg64 &rhs_helper_reg,
@@ -332,12 +335,14 @@ rhs_arg_static_params_t::rhs_arg_static_params_t(int rhs_dt_helper_vmm_idx,
         bool preserve_vmm_helper, int abi_param_offset, dim_t dst_orig_offset,
         const memory_desc_wrapper &dst_d, int tail_size,
         const Xbyak::Opmask &tail_opmask, const Xbyak::Reg64 &reg_tail_size,
-        bool use_exact_tail_scalar_bcast)
+        bool use_exact_tail_scalar_bcast, int rhs_prelu_helper_vmm_idx)
     : rhs_arg_static_params_t(rhs_dt_helper_vmm_idx, rhs_addr_reg,
               rhs_helper_reg, rhs_addr_cache_reg, preserve_gpr_helpers,
               preserve_vmm_helper, abi_param_offset, dst_orig_offset, dst_d,
               tail_size, tail_opmask, use_exact_tail_scalar_bcast,
-              reg_tail_size, true /*is_opmask_set*/) {}
+              reg_tail_size, true /*is_opmask_set*/) {
+    this->rhs_prelu_helper_vmm_idx = rhs_prelu_helper_vmm_idx;
+}
 
 rhs_arg_static_params_t::rhs_arg_static_params_t(int rhs_dt_helper_vmm_idx,
         const Xbyak::Reg64 &rhs_addr_reg, const Xbyak::Reg64 &rhs_helper_reg,
@@ -637,6 +642,8 @@ void jit_uni_binary_injector_t<Vmm>::compute_vector_range_impl(
             || rhs_arg_data_type != data_type::f32 || bcast_f32_non_avx512
             || should_preserve_vmm_tail || post_op.is_prelu()
             || (post_op.is_binary() && is_cmp_alg(post_op.binary.alg))
+            || (post_op.is_binary()
+                    && post_op.binary.alg == alg_kind::binary_prelu)
             || needs_ternary_input;
 
     // Phase 1 Validate temporary vmm user hint
@@ -2994,6 +3001,8 @@ void jit_uni_binary_injector_t<Vmm>::inject_binary(
     const bool is_prelu = post_op.is_prelu();
     const auto alg = is_prelu ? alg_kind::undef : post_op.binary.alg;
     const bool cmp_op = is_cmp_alg(alg);
+    // OpenVINO fork: prelu expressed as a binary algorithm.
+    const bool binary_prelu = alg == alg_kind::binary_prelu;
     const auto rhs_arg_data_type
             = get_src1_desc(post_op, rhs_arg_static_params_.dst_d).data_type;
     const bool scalar_f32
@@ -3007,7 +3016,7 @@ void jit_uni_binary_injector_t<Vmm>::inject_binary(
             || (scalar_f32 && !has_avx512_core_)
             || with_tail_not_fusable_to_binary_op
             || !binary_op_with_unaligned_mem_operand_allowed_
-            || (cmp_op && !has_avx512_core_)
+            || ((cmp_op || binary_prelu) && !has_avx512_core_)
             || cmp_op_with_tail_vector_mem_operand;
 
     if (process_rhs_arg_using_tmp_vmm) {
@@ -3691,8 +3700,58 @@ void jit_uni_binary_injector_t<Vmm>::execute_binary(alg_kind_t binary_alg,
         case alg_kind::binary_ne:
             execute_cmp_binary(dst, lhs, rhs, jit_generator_t::_cmp_neq_uq);
             break;
+        case alg_kind::binary_prelu: execute_prelu_binary(dst, lhs, rhs); break;
         default: assert(!"unsupported algorithm");
     }
+}
+
+static inline int operand_vmm_idx(const Xbyak::Address &) {
+    return -1;
+}
+static inline int operand_vmm_idx(const Xbyak::Reg &reg) {
+    return reg.getIdx();
+}
+
+// OpenVINO fork: `alg_kind::binary_prelu`, dst = lhs >= 0 ? lhs : lhs * rhs.
+// Same dispatch rule as in `execute_cmp_binary`: a memory or `Zmm` operand
+// only comes from the AVX-512 opmask flow, a vector register operand of a lower
+// width keeps the VEX sequence.
+template <typename Vmm>
+template <typename T>
+typename std::enable_if<std::is_same<T, Xbyak::Zmm>::value
+        || std::is_same<T, Xbyak::Address>::value>::type
+jit_uni_binary_injector_t<Vmm>::execute_prelu_binary(
+        const Vmm &dst, const Vmm &lhs, const T &rhs) const {
+    assert(has_avx512_core_ && "prelu with an opmask requires AVX-512");
+    Xbyak::Opmask maybe_tail_kmask = Xbyak::Opmask(dst.getOpmaskIdx());
+
+    // The helper vmm must be neither `lhs` nor a part of `rhs`.
+    int aux0_idx = rhs_arg_static_params_.rhs_prelu_helper_vmm_idx;
+    while (aux0_idx == lhs.getIdx() || aux0_idx == operand_vmm_idx(rhs))
+        aux0_idx = (aux0_idx + 1) % isa_num_vregs(isa_);
+    const Vmm vmm_aux0 = Vmm(aux0_idx);
+    Xbyak::Opmask aux_kmask = get_aux_kmask();
+
+    push_opmask(host_, aux_kmask);
+    push_vmm(host_, vmm_aux0);
+
+    host_->uni_vpxor(vmm_aux0, vmm_aux0, vmm_aux0);
+    host_->vcmpps(aux_kmask | maybe_tail_kmask, lhs, vmm_aux0,
+            jit_generator_t::_cmp_lt_os);
+    pop_vmm(host_, vmm_aux0);
+    host_->uni_vmulps(Vmm(dst.getIdx()) | aux_kmask, lhs, rhs);
+    pop_opmask(host_, aux_kmask);
+}
+
+template <typename Vmm>
+template <typename T>
+typename std::enable_if<!(std::is_same<T, Xbyak::Zmm>::value
+        || std::is_same<T, Xbyak::Address>::value)>::type
+jit_uni_binary_injector_t<Vmm>::execute_prelu_binary(
+        const Vmm &dst, const Vmm &lhs, const T &rhs) const {
+    // `rhs` is a temporary register, it can be overwritten.
+    host_->uni_vmulps(rhs, rhs, lhs);
+    host_->uni_vblendvps(dst, lhs, rhs, lhs);
 }
 
 template <typename Vmm>
