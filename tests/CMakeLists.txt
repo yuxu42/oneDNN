@@ -88,6 +88,7 @@ if(NOT DNNL_CPU_RUNTIME STREQUAL "NONE" AND
    # under CTest. Since TBB doesn't provide C API to perform finalization
    # we have to skip C tests.
    NOT DNNL_CPU_RUNTIME STREQUAL "TBB" AND
+   NOT DNNL_CPU_RUNTIME STREQUAL "TBB_AUTO" AND
    NOT DNNL_CPU_SYCL)
     find_libm(LIBM)
     register_exe(api-c api.c "test" "${LIBM}")

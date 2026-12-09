@@ -42,7 +42,9 @@
 // #define XBYAK_USE_MMAP_ALLOCATOR
 // #endif
 
-#if defined(NDEBUG) && (!defined(XBYAK_NO_EXCEPTION) || !defined(DNNL_ENABLE_EXCEPTIONS))
+// OpenVINO fork: XBYAK_NO_EXCEPTION is controlled by the DNNL_XBYAK_NO_EXCEPTION
+// cmake option (ON by default), so that it can be explicitly disabled.
+#ifdef DNNL_XBYAK_NO_EXCEPTION
 #define XBYAK_NO_EXCEPTION
 #endif
 
