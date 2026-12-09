@@ -401,7 +401,7 @@ status_t nspc_batch_normalization_bwd_t::execute_backward(
                             src + s_off * dt_size);
                 }
 
-#if CLANG_WA_02_SAFE_TO_USE_OMP_SIMD
+#if CLANG_WA_02_SAFE_TO_USE_OMP_SIMD && !defined(_MSC_VER)
                 PRAGMA_OMP_SIMD(simdlen(16))
 #endif
                 for (dim_t c = 0; c < nb_c_blk * c_blk; c++) {
