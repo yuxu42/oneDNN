@@ -32,8 +32,10 @@ using namespace Xbyak;
 template <cpu_isa_t isa>
 struct jit_uni_fork_softmax_kernel_f32 : public jit_generator_t {
     DECLARE_CPU_JIT_AUX_FUNCTIONS(jit_uni_softmax_kernel_f32)
-    using Vmm = typename utils::conditional3<isa == sse41, Xmm,
-            isa == avx2, Ymm, Zmm>::type;
+    // upstream dropped the sse41 isa: only avx2 (Ymm) and avx512_core (Zmm)
+    static_assert(utils::one_of(isa, avx2, avx512_core),
+            "fork softmax supports avx2 and avx512_core only");
+    using Vmm = typename utils::conditional<isa == avx2, Ymm, Zmm>::type;
 
     jit_uni_fork_softmax_kernel_f32(jit_softmax_conf_t ajpp);
 

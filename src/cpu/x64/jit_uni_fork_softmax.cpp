@@ -25,6 +25,9 @@ namespace x64 {
 using namespace utils;
 
 template <cpu_isa_t isa>
+DEFINE_PD_CREATE(jit_uni_fork_softmax_fwd_t<isa>::pd_t)
+
+template <cpu_isa_t isa>
 jit_uni_fork_softmax_fwd_t<isa>::jit_uni_fork_softmax_fwd_t(const pd_t *apd)
         : primitive_t(apd) {}
 
@@ -101,7 +104,6 @@ status_t jit_uni_fork_softmax_fwd_t<isa>::execute(const exec_ctx_t &ctx) const {
     return status::success;
 }
 
-template struct jit_uni_fork_softmax_fwd_t<sse41>;
 template struct jit_uni_fork_softmax_fwd_t<avx2>;
 template struct jit_uni_fork_softmax_fwd_t<avx512_core>;
 

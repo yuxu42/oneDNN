@@ -225,7 +225,7 @@ void jit_uni_fork_softmax_kernel_f32<isa>::simd_expf(const Vmm &vmm_src) {
     uni_vaddps(vmm_src, vmm_src, ptr[imm_addr64 + 1 * vlen]);
 
     // tmp = floorf(fx)
-    if (isa < avx512_core) {
+    if (isa != avx512_core) {
         uni_vroundps(vmm_aux1, vmm_src, _op_floor);
     } else {
         vcvtps2dq(vmm_aux1 | T_rd_sae, vmm_src);
@@ -422,13 +422,7 @@ void jit_uni_fork_softmax_kernel_f32<isa>::simd_loop_div(int ur_inner) {
     Label loop_channel_end;
 
     for (int i = 0; i < ur_inner; ++i) {
-        if (isa == sse41) {
-            uni_vmovups(vmm_aux0, vmm_one);
-            uni_vdivps(vmm_aux0, vmm_aux0, vreg_denom(i));
-            uni_vmovups(vreg_denom(i), vmm_aux0);
-        } else {
-            uni_vdivps(vreg_denom(i), vmm_one, vreg_denom(i));
-        }
+        uni_vdivps(vreg_denom(i), vmm_one, vreg_denom(i));
     }
 
     mov(reg_ch_work, reg_channels);
@@ -735,7 +729,6 @@ void jit_uni_fork_softmax_kernel_f32<isa>::generate_dense() {
     prepare_table();
 }
 
-template struct jit_uni_fork_softmax_kernel_f32<sse41>;
 template struct jit_uni_fork_softmax_kernel_f32<avx2>;
 template struct jit_uni_fork_softmax_kernel_f32<avx512_core>;
 
