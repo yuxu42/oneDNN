@@ -41,7 +41,12 @@ macro(add_tbb_threading)
         get_target_property(TBB_LOCATION TBB::tbb LOCATION)
         message(STATUS "Found TBB: ${TBB_LOCATION}")
 
-        include_directories_with_host_compiler(${TBB_INCLUDE_DIRS})
+        # Include TBB headers as system ones (OpenVINO fork) so that warnings
+        # coming from them do not break the build.
+        foreach(inc_dir ${TBB_INCLUDE_DIRS})
+            include_directories(BEFORE SYSTEM ${inc_dir})
+            append_host_compiler_options(CMAKE_CXX_FLAGS "-I${inc_dir}")
+        endforeach()
         list(APPEND EXTRA_SHARED_LIBS TBB::tbb)
     elseif(DNNL_CPU_RUNTIME STREQUAL "NONE")
         message(FATAL_ERROR "For GPU only SYCL configuration TBB is required for testing.")
@@ -50,7 +55,7 @@ macro(add_tbb_threading)
     endif()
 endmacro()
 
-if(NOT DNNL_CPU_THREADING_RUNTIME STREQUAL "TBB")
+if(NOT "${DNNL_CPU_THREADING_RUNTIME}" MATCHES "^(TBB|TBB_AUTO)$")
     return()
 endif()
 

@@ -311,9 +311,10 @@ custom_option(BENCHDNN_USE_RDPMC OFF
 
 onednn_option(CPU_RUNTIME "OMP"
     "Specifies the threading runtime for CPU engines;
-    supports OMP (default), TBB, SYCL, SEQ, or THREADPOOL.")
+    supports OMP (default), TBB, TBB_AUTO (TBB with the default auto
+    partitioner, OpenVINO fork), SYCL, SEQ, or THREADPOOL.")
 
-if(NOT "${DNNL_CPU_RUNTIME}" MATCHES "^(NONE|OMP|TBB|SEQ|THREADPOOL|DPCPP|SYCL)$")
+if(NOT "${DNNL_CPU_RUNTIME}" MATCHES "^(NONE|OMP|TBB|TBB_AUTO|SEQ|THREADPOOL|DPCPP|SYCL)$")
     message(FATAL_ERROR "Unsupported CPU runtime: ${DNNL_CPU_RUNTIME}")
 endif()
 
@@ -337,6 +338,10 @@ custom_option(TBBROOT ""
 # ---------------
 # x64 CPU options
 # ---------------
+
+# OpenVINO fork: allow explicitly disabling XBYAK_NO_EXCEPTION
+option(DNNL_XBYAK_NO_EXCEPTION
+    "Enables XBYAK_NO_EXCEPTION" ON) # enabled by default
 
 onednn_option(ENABLE_MAX_CPU_ISA ON
     "Enables control of CPU ISA detected by oneDNN via DNNL_MAX_CPU_ISA
