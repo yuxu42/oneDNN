@@ -100,9 +100,8 @@ status_t fill_blocked(memory_desc_t &md, std::initializer_list<int> perm,
     return fill_blocked_impl(md, perm, inner_blks, inner_idxs);
 }
 
-status_t fill_blocked(memory_desc_t &md, std::vector<int>& perm,
-                      std::vector<int>& inner_blks,
-                      std::vector<int>& inner_idxs) {
+status_t fill_blocked(memory_desc_t &md, std::vector<int> &perm,
+        std::vector<int> &inner_blks, std::vector<int> &inner_idxs) {
     return fill_blocked_impl(md, perm, inner_blks, inner_idxs);
 }
 
@@ -355,6 +354,23 @@ status_t process_tag(F f, format_tag_t tag, Args&&... args) {
         C(aBC32b32c, {0, 1, 2}, {32, 32}, {1, 2});
         C(aBC48b16c, {0, 1, 2}, {48, 16}, {1, 2});
         C(aBC48b32c, {0, 1, 2}, {48, 32}, {1, 2});
+        C(aBC8c8b2c, {0, 1, 2}, {8, 8, 2}, {2, 1, 2});
+        C(aBC8c16b2c, {0, 1, 2}, {8, 16, 2}, {2, 1, 2});
+        C(aBC8c24b2c, {0, 1, 2}, {8, 24, 2}, {2, 1, 2});
+        C(aBC8c32b2c, {0, 1, 2}, {8, 32, 2}, {2, 1, 2});
+        C(aBC8c64b2c, {0, 1, 2}, {8, 64, 2}, {2, 1, 2});
+        C(aBC16c16b2c, {0, 1, 2}, {16, 16, 2}, {2, 1, 2});
+        C(aBC16c32b2c, {0, 1, 2}, {16, 32, 2}, {2, 1, 2});
+        C(aBC16c48b2c, {0, 1, 2}, {16, 48, 2}, {2, 1, 2});
+        C(aBC16c64b2c, {0, 1, 2}, {16, 64, 2}, {2, 1, 2});
+        C(aBC16c16b4c, {0, 1, 2}, {16, 16, 4}, {2, 1, 2});
+        C(aBC16c32b4c, {0, 1, 2}, {16, 32, 4}, {2, 1, 2});
+        C(aBC16c48b4c, {0, 1, 2}, {16, 48, 4}, {2, 1, 2});
+        C(aBC16c64b4c, {0, 1, 2}, {16, 64, 4}, {2, 1, 2});
+        C(aBC4c8b4c, {0, 1, 2}, {4, 8, 4}, {2, 1, 2});
+        C(aBC4c16b4c, {0, 1, 2}, {4, 16, 4}, {2, 1, 2});
+        C(aBC4c24b4c, {0, 1, 2}, {4, 24, 4}, {2, 1, 2});
+        C(aBC4c32b4c, {0, 1, 2}, {4, 32, 4}, {2, 1, 2});
         C(aCB4c8b8c2b, {0, 2, 1}, {4, 8, 8, 2}, {2, 1, 2, 1});
         C(aCB4c8b8c4b, {0, 2, 1}, {4, 8, 8, 4}, {2, 1, 2, 1});
         C(aCB4c8b16c2b, {0, 2, 1}, {4, 8, 16, 2}, {2, 1, 2, 1});
@@ -431,6 +447,7 @@ status_t process_tag(F f, format_tag_t tag, Args&&... args) {
         C(ABcd8a16b2a, {0, 1, 2, 3}, {8, 16, 2}, {0, 1, 0});
         C(BAcd8a16b2a, {1, 0, 2, 3}, {8, 16, 2}, {0, 1, 0});
         C(ABcd8a8b, {0, 1, 2, 3}, {8, 8}, {0, 1});
+        C(ABcd8a32b, {0, 1, 2, 3}, {8, 32}, {0, 1});
         C(ABcd8a4b, {0, 1, 2, 3}, {8, 4}, {0, 1});
         C(ABcd8a2b, {0, 1, 2, 3}, {8, 2}, {0, 1});
         C(aBcd8b, {0, 1, 2, 3}, {8}, {1});
@@ -631,6 +648,8 @@ status_t process_tag(F f, format_tag_t tag, Args&&... args) {
         C(aCBdef4b4c, {0, 2, 1, 3, 4, 5}, {4, 4}, {1, 2});
         C(aCBdef8b8c, {0, 2, 1, 3, 4, 5}, {8, 8}, {1, 2});
         C(aCBdef16b16c, {0, 2, 1, 3, 4, 5}, {16, 16}, {1, 2});
+        C(Abcdef4a, {0, 1, 2, 3, 4, 5}, {4}, {0});
+        C(Abcdef8a, {0, 1, 2, 3, 4, 5}, {8}, {0});
         C(Abcdef16a, {0, 1, 2, 3, 4, 5}, {16}, {0});
         C(Abcdef32a, {0, 1, 2, 3, 4, 5}, {32}, {0});
         C(aCBd16c16b, {0, 2, 1, 3}, {16, 16}, {2, 1});
