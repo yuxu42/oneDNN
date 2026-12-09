@@ -214,6 +214,7 @@ public:
         _cmp_nlt_us = 5u,
         _cmp_nle_us = 6u,
 
+        _op_near = 0u,
         _op_floor = 1u,
         _op_mxcsr = 4u,
     };
@@ -594,6 +595,14 @@ public:
         else
             movdqu(x, addr);
     }
+
+    void uni_vmovdqu(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2) {
+        if (is_valid_isa(avx2))
+            vmovdqu(x1, x2);
+        else
+            movdqu(x1, x2);
+    }
+
     void uni_vmovdqu(const Xbyak::Ymm &x, const Xbyak::Address &addr) {
         vmovdqu(x, addr);
     }
@@ -871,7 +880,7 @@ public:
 
     void uni_vhsubps(const Xbyak::Xmm &x, const Xbyak::Xmm &x2,
                      const Xbyak::Operand &op) {
-        if (is_valid_isa(avx)) {
+        if (is_valid_isa(avx2)) {
             vhsubps(x, x2, op);
         } else {
             if (!x.isEqualIfNotInherited(x2)) {
@@ -983,7 +992,7 @@ public:
 
     void uni_vaddsubps(const Xbyak::Xmm &x, const Xbyak::Operand &op1,
                        const Xbyak::Operand &op2) {
-        if (is_valid_isa(avx)) {
+        if (is_valid_isa(avx2)) {
             vaddsubps(x, op1, op2);
         } else {
             if (!x.isEqualIfNotInherited(op1)) {
@@ -1653,7 +1662,7 @@ public:
 
     void uni_cmpneqps(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2,
             const Xbyak::Operand &op) {
-        if (is_valid_isa(avx))
+        if (is_valid_isa(avx2))
             vcmpneqps(x1, x2, op);
         else {
             if (x1.getIdx() != x2.getIdx()) uni_vmovups(x1, x2);
@@ -1782,7 +1791,7 @@ public:
     }
 
     void uni_vcvttps2dq(const Xbyak::Xmm &x, const Xbyak::Operand &op) {
-        if (is_valid_isa(avx))
+        if (is_valid_isa(avx2))
             vcvttps2dq(x, op);
         else
             cvttps2dq(x, op);
@@ -2056,6 +2065,16 @@ public:
         vpshufb(x1, x2, op);
     }
 
+    void uni_vcmpgtps(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2,
+            const Xbyak::Operand &op) {
+        if (is_valid_isa(avx2))
+            vcmpps(x1, x2, op, _cmp_nle_us);
+        else {
+            assert(x1.getIdx() == x2.getIdx());
+            cmpps(x1, op, _cmp_nle_us);
+        }
+    }
+
     void uni_vpand(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2,
             const Xbyak::Operand &op) {
         if (is_valid_isa(avx512_core) && x1.getBit() == 512)
@@ -2068,6 +2087,16 @@ public:
         }
     }
 
+    void uni_vpand(const Xbyak::Ymm &x1, const Xbyak::Ymm &x2,
+            const Xbyak::Operand &op = Xbyak::Operand()) {
+        vpand(x1, x2, op);
+    }
+
+    void uni_vcmpgtps(const Xbyak::Ymm &x1, const Xbyak::Ymm &x2,
+            const Xbyak::Operand &op) {
+        vcmpgtps(x1, x2, op);
+    }
+
     void uni_vpslldq(
             const Xbyak::Xmm &x, const Xbyak::Operand &op, const int imm) {
         if (is_valid_isa(avx2))
@@ -2077,6 +2106,7 @@ public:
             pslldq(x, imm);
         }
     }
+
     void uni_vpslldq(
             const Xbyak::Ymm &x, const Xbyak::Operand &op, const int imm) {
         vpslldq(x, op, static_cast<uint8_t>(imm));
@@ -2180,17 +2210,12 @@ public:
 
     // End of custom instructions section.
 
-    void uni_vcmpgtps(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2,
-                      const Xbyak::Operand &op) {
-        assert(x1.getIdx() == x2.getIdx());
-        cmpps(x1, op, _cmp_nle_us);
+    void uni_vmovshdup(const Xbyak::Xmm &x, const Xbyak::Operand &op) {
+        if (is_valid_isa(avx2))
+            vmovshdup(x, op);
+        else
+            movshdup(x, op);
     }
-
-    void uni_vcmpgtps(const Xbyak::Ymm &x1, const Xbyak::Ymm &x2,
-                      const Xbyak::Operand &op) {
-        vcmpgtps(x1, x2, op);
-    }
-
     void mul_by_const(
             const Xbyak::Reg &out, const Xbyak::Reg64 &tmp, int value) {
         // Generates a shift + add sequence for multiplicating contents of the

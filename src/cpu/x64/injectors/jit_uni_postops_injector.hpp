@@ -26,7 +26,9 @@
 #include "common/utils.hpp"
 #include "cpu/x64/injectors/injector_utils.hpp"
 #include "cpu/x64/injectors/jit_uni_binary_injector.hpp"
+#include "cpu/x64/injectors/jit_uni_depthwise_injector.hpp"
 #include "cpu/x64/injectors/jit_uni_eltwise_injector.hpp"
+#include "cpu/x64/injectors/jit_uni_quantization_injector.hpp"
 #include "cpu/x64/injectors/jit_uni_sum_injector.hpp"
 #include "cpu/x64/jit_generator.hpp"
 #include <initializer_list>
@@ -80,12 +82,34 @@ public:
             const post_ops_t &post_ops,
             const binary_injector::static_params_t &binary_static_params,
             bool inject_sum);
-    // This is the delegation target for the other constructor, since it owns
+    jit_uni_postops_injector_t(jit_generator_t *host,
+            const post_ops_t &post_ops,
+            const binary_injector::static_params_t &binary_static_params,
+            const eltwise_injector::static_params_t &eltwise_static_params,
+            bool inject_sum);
+    // OpenVINO fork: constructors for chains holding legacy depthwise /
+    // quantization post-ops. `quantization_static_params` carries the
+    // registers used by quantization injectors.
+    jit_uni_postops_injector_t(jit_generator_t *host,
+            const post_ops_t &post_ops,
+            const binary_injector::static_params_t &binary_static_params,
+            const quantization_injector::static_params_t
+                    &quantization_static_params,
+            bool inject_sum);
+    jit_uni_postops_injector_t(jit_generator_t *host,
+            const post_ops_t &post_ops,
+            const eltwise_injector::static_params_t &eltwise_static_params,
+            const quantization_injector::static_params_t
+                    &quantization_static_params,
+            bool inject_sum);
+    // This is the delegation target for the other constructors, since it owns
     // all construction state.
     jit_uni_postops_injector_t(jit_generator_t *host,
             const post_ops_t &post_ops,
             const binary_injector::static_params_t &binary_static_params,
             const eltwise_injector::static_params_t &eltwise_static_params,
+            const quantization_injector::static_params_t
+                    &quantization_static_params,
             bool inject_sum);
 
     // Generates code of post_ops chain injected to host primitive. Applied to
@@ -108,6 +132,36 @@ public:
     void compute_vector(int idx,
             const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params);
     void compute_vector(int idx);
+
+    // OpenVINO fork: overloads that also handle legacy depthwise and
+    // quantization post-ops. `ddp` / `qdp` describe where the runtime data of
+    // these post-ops is (see jit_uni_depthwise_injector.hpp and
+    // jit_uni_quantization_injector.hpp).
+    void compute_vector_range(const injector_utils::vmm_index_set_t &vmm_idxs,
+            const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+            const depthwise_injector::dynamic_params_t &ddp,
+            const quantization_injector::dynamic_params_t &qdp,
+            bool is_broadcast = false);
+    void compute_vector_range(int start_idx, int end_idx,
+            const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+            const depthwise_injector::dynamic_params_t &ddp,
+            const quantization_injector::dynamic_params_t &qdp);
+    void compute_vector(int idx,
+            const depthwise_injector::dynamic_params_t &ddp,
+            const quantization_injector::dynamic_params_t &qdp,
+            bool is_broadcast = false);
+    void compute_vector(int idx,
+            const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+            const depthwise_injector::dynamic_params_t &ddp,
+            const quantization_injector::dynamic_params_t &qdp);
+
+    // Copies the pointers of depthwise / quantization post-ops data from the
+    // array stored at `post_ops_data_reg + post_ops_data_offset` to the stack.
+    // Has to be paired with reset_stack_pointer().
+    void push_post_ops_data_on_stack(const Xbyak::Reg64 &post_ops_data_reg,
+            std::size_t post_ops_data_offset, const Xbyak::Reg64 &aux_reg0,
+            const Xbyak::Reg64 &aux_reg1);
+    void reset_stack_pointer();
 
     // Loads the scalar RHS of eligible binary post-ops once, as f32 in all
     // lanes, into registers taken in order from `vmm_idxs`. Passing the result
@@ -161,9 +215,15 @@ private:
     // When unset, a sum entry is skipped because the kernel applies it itself.
     const bool inject_sum_;
     const memory_desc_wrapper dst_d_;
+    // OpenVINO fork: legacy post-ops injectors, in post-ops chain order.
+    std::vector<std::unique_ptr<jit_uni_depthwise_injector_f32<Vmm>>>
+            depthwise_injectors_;
+    std::vector<std::unique_ptr<jit_uni_quantization_injector_f32<Vmm>>>
+            quantization_injectors_;
+    std::size_t post_ops_pointers_count_ = 0;
 };
 
-enum post_op_type { sum = 0, eltwise, binary, prelu };
+enum post_op_type { sum = 0, eltwise, binary, prelu, depthwise, quantization };
 
 struct post_ops_ok_args_t {
     post_ops_ok_args_t(const cpu_isa_t isa,

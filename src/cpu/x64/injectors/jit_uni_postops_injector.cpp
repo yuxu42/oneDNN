@@ -14,6 +14,9 @@
 * limitations under the License.
 *******************************************************************************/
 #include <cassert>
+#include <map>
+#include <set>
+#include <type_traits>
 #include <vector>
 #include "common/verbose.hpp"
 #include "cpu/x64/injectors/jit_uni_postops_injector.hpp"
@@ -50,6 +53,7 @@ jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
         jit_generator_t *host, const post_ops_t &post_ops,
         const binary_injector::static_params_t &binary_static_params,
         const eltwise_injector::static_params_t &eltwise_static_params,
+        const quantization_injector::static_params_t &quantization_static_params,
         bool inject_sum)
     : post_ops_(post_ops)
     , host_(host)
@@ -58,6 +62,7 @@ jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
     , dst_d_(binary_static_params.rhs_arg_static_params.dst_d) {
 
     const auto &esp = eltwise_static_params;
+    const auto &qsp = quantization_static_params;
     bool is_like_binary = false;
     bool is_eltwise = false;
     bool is_sum = false;
@@ -79,6 +84,15 @@ jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
             is_like_binary = true;
         } else if (post_op.is_sum(false, false)) {
             is_sum = true;
+        } else if (post_op.is_depthwise()) {
+            depthwise_injectors_.emplace_back(
+                    new jit_uni_depthwise_injector_f32<Vmm>(host, post_op));
+        } else if (post_op.is_quantization()) {
+            quantization_injectors_.emplace_back(
+                    new jit_uni_quantization_injector_f32<Vmm>(host, post_op,
+                            Vmm(qsp.vmm_d_weights_idx),
+                            Vmm(qsp.vmm_d_bias_idx), qsp.reg_d_weights,
+                            qsp.reg_d_bias));
         }
     }
 
@@ -118,9 +132,72 @@ template <typename Vmm>
 jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
         jit_generator_t *host, const post_ops_t &post_ops,
         const binary_injector::static_params_t &binary_static_params,
+        const eltwise_injector::static_params_t &eltwise_static_params,
         bool inject_sum)
     : jit_uni_postops_injector_t(host, post_ops, binary_static_params,
-              eltwise_injector::static_params_t(), inject_sum) {}
+              eltwise_static_params, quantization_injector::static_params_t(),
+              inject_sum) {}
+
+template <typename Vmm>
+jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
+        jit_generator_t *host, const post_ops_t &post_ops,
+        const binary_injector::static_params_t &binary_static_params,
+        bool inject_sum)
+    : jit_uni_postops_injector_t(host, post_ops, binary_static_params,
+              eltwise_injector::static_params_t(),
+              quantization_injector::static_params_t(), inject_sum) {}
+
+template <typename Vmm>
+jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
+        jit_generator_t *host, const post_ops_t &post_ops,
+        const binary_injector::static_params_t &binary_static_params,
+        const quantization_injector::static_params_t &quantization_static_params,
+        bool inject_sum)
+    : jit_uni_postops_injector_t(host, post_ops, binary_static_params,
+              eltwise_injector::static_params_t(), quantization_static_params,
+              inject_sum) {}
+
+// Chain without binary injector: the legacy conv kernels that use it do not
+// have rhs arguments of binary post-ops, a sum post-op (if any) is applied by
+// the kernel itself.
+template <typename Vmm>
+jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
+        jit_generator_t *host, const post_ops_t &post_ops,
+        const eltwise_injector::static_params_t &eltwise_static_params,
+        const quantization_injector::static_params_t &quantization_static_params,
+        bool inject_sum)
+    : post_ops_(post_ops)
+    , host_(host)
+    , binary_injector_(nullptr)
+    , inject_sum_(inject_sum)
+    , dst_d_(types::zero_md()) {
+    assert(!inject_sum && "sum injection requires the binary injector");
+    MAYBE_UNUSED(inject_sum_);
+
+    const auto &esp = eltwise_static_params;
+    const auto &qsp = quantization_static_params;
+
+    for (int i = 0; i < post_ops_.len(); i++) {
+        const auto &post_op = post_ops_.entry_[i];
+
+        if (post_op.is_eltwise()) {
+            alg_to_eltwise_injector_.emplace(i,
+                    jit_uni_eltwise_injector_t<Vmm>(host_, post_op.eltwise,
+                            data_type::f32, esp.save_state, esp.p_table_,
+                            esp.k_mask_, esp.is_fwd, esp.use_dst,
+                            esp.preserve_vmm, esp.preserve_p_table));
+        } else if (post_op.is_depthwise()) {
+            depthwise_injectors_.emplace_back(
+                    new jit_uni_depthwise_injector_f32<Vmm>(host, post_op));
+        } else if (post_op.is_quantization()) {
+            quantization_injectors_.emplace_back(
+                    new jit_uni_quantization_injector_f32<Vmm>(host, post_op,
+                            Vmm(qsp.vmm_d_weights_idx),
+                            Vmm(qsp.vmm_d_bias_idx), qsp.reg_d_weights,
+                            qsp.reg_d_bias));
+        }
+    }
+}
 
 template <typename Vmm>
 void jit_uni_postops_injector_t<Vmm>::compute_vector_range(int start_idx,
@@ -165,6 +242,138 @@ void jit_uni_postops_injector_t<Vmm>::compute_vector_range(
 }
 
 template <typename Vmm>
+void jit_uni_postops_injector_t<Vmm>::compute_vector_range(int start_idx,
+        int end_idx,
+        const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+        const depthwise_injector::dynamic_params_t &ddp,
+        const quantization_injector::dynamic_params_t &qdp) {
+
+    injector_utils::vmm_index_set_t vmm_idxs;
+    for (int i = start_idx; i < end_idx; i++)
+        vmm_idxs.emplace(i);
+    compute_vector_range(vmm_idxs, rhs_arg_params, ddp, qdp);
+}
+
+template <typename Vmm>
+void jit_uni_postops_injector_t<Vmm>::compute_vector_range(
+        const injector_utils::vmm_index_set_t &vmm_idxs,
+        const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+        const depthwise_injector::dynamic_params_t &ddp,
+        const quantization_injector::dynamic_params_t &qdp, bool is_broadcast) {
+    // Offset (in bytes) of the next depthwise / quantization data pointer in
+    // the post-ops data array: only these two kinds advance it.
+    std::size_t post_ops_data_offset = 0;
+    std::size_t depthwise_inj_idx = 0;
+    std::size_t quantization_inj_idx = 0;
+
+    binary_injector_utils::for_each_post_op_with_rhs_arg_idx(post_ops_,
+            [&](int i, const post_ops_t::entry_t &post_op, int rhs_arg_idx) {
+        if (post_op.is_eltwise()) {
+            alg_to_eltwise_injector_.at(i).compute_vector_range(vmm_idxs);
+        } else if (post_op.is_like_binary()) {
+            binary_injector_->compute_vector_range(
+                    vmm_idxs, rhs_arg_idx, post_op, rhs_arg_params);
+        } else if (post_op.is_depthwise()) {
+            auto &inj = depthwise_injectors_[depthwise_inj_idx];
+            const Xbyak::RegExp depthwise_arg_base = ddp.reg_post_ops_data
+                    + ddp.base_post_ops_data_offset + post_ops_data_offset;
+            if (ddp.useAddr)
+                inj->init_ptrs(depthwise_arg_base, ddp.reg_d_weights,
+                        ddp.reg_d_bias, ddp.reg_init_off_addr, false);
+            else
+                inj->init_ptrs(depthwise_arg_base, ddp.reg_d_weights,
+                        ddp.reg_d_bias, ddp.reg_init_off, false);
+
+            // The sse41 prelu flavour uses implicit xmm0 and has to preserve
+            // the registers it clobbers.
+            const bool need_to_preserve
+                    = post_op.depthwise.alg == alg_kind::depthwise_prelu
+                    && std::is_same<Vmm, Xbyak::Xmm>::value;
+
+            for (auto vmm_idx : vmm_idxs) {
+                inj->compute(vmm_idx, vmm_idx + 1,
+                        need_to_preserve ? 0 : ddp.vmm_d_weights_idx,
+                        ddp.vmm_d_bias_idx, ddp.reg_d_weights, ddp.reg_d_bias,
+                        is_broadcast, ddp.vmm_idx_off.at(vmm_idx),
+                        need_to_preserve);
+            }
+
+            post_ops_data_offset += inj->memoryStep();
+            depthwise_inj_idx++;
+        } else if (post_op.is_quantization()) {
+            auto &inj = quantization_injectors_[quantization_inj_idx];
+
+            // Group vmm indices by the offset of their channels.
+            std::vector<std::pair<int, std::set<size_t>>> vecOfVmmIdxsSets;
+            std::multimap<int, size_t> offsetVmmIdxMap;
+            for (auto vmm_idx : vmm_idxs)
+                offsetVmmIdxMap.insert({qdp.vmm_idx_off.at(vmm_idx), vmm_idx});
+
+            auto externalIt = offsetVmmIdxMap.begin();
+            while (externalIt != offsetVmmIdxMap.end()) {
+                auto internalIt = externalIt;
+                auto endInternalIt
+                        = offsetVmmIdxMap.upper_bound(externalIt->first);
+
+                std::set<size_t> vmmIndexesToProcess;
+                while (internalIt != endInternalIt) {
+                    vmmIndexesToProcess.insert(internalIt->second);
+                    internalIt++;
+                }
+                vecOfVmmIdxsSets.push_back(
+                        {externalIt->first, vmmIndexesToProcess});
+
+                externalIt = endInternalIt;
+            }
+
+            const bool do_dequantization = post_op.quantization.alg
+                    == alg_kind::quantization_quantize_dequantize;
+            const bool do_rounding = do_dequantization
+                    || qdp.dst_dt == dnnl_f32 || i != post_ops_.len() - 1;
+
+            const Xbyak::RegExp quant_arg_base = qdp.reg_post_ops_data
+                    + qdp.base_post_ops_data_offset + post_ops_data_offset;
+            if (qdp.useAddr)
+                inj->init_crop_ptrs(quant_arg_base, qdp.reg_oc_off_addr);
+            else
+                inj->init_crop_ptrs(quant_arg_base, qdp.reg_oc_off);
+
+            for (auto &IdxSetPair : vecOfVmmIdxsSets)
+                inj->compute_crop(IdxSetPair.second, IdxSetPair.first, false,
+                        is_broadcast);
+
+            if (qdp.useAddr)
+                inj->init_input_scale_shift_ptrs(
+                        quant_arg_base, qdp.reg_oc_off_addr);
+            else
+                inj->init_input_scale_shift_ptrs(
+                        quant_arg_base, qdp.reg_oc_off);
+
+            for (auto &IdxSetPair : vecOfVmmIdxsSets)
+                inj->compute_input_scale_shift(IdxSetPair.second,
+                        IdxSetPair.first, do_rounding, false, is_broadcast);
+
+            if (qdp.useAddr)
+                inj->init_output_scale_shift_ptrs(
+                        quant_arg_base, qdp.reg_oc_off_addr);
+            else
+                inj->init_output_scale_shift_ptrs(
+                        quant_arg_base, qdp.reg_oc_off);
+
+            for (auto &IdxSetPair : vecOfVmmIdxsSets)
+                inj->compute_output_scale_shift(IdxSetPair.second,
+                        IdxSetPair.first, false, is_broadcast);
+
+            post_ops_data_offset += inj->memoryStep();
+            quantization_inj_idx++;
+        } else if (inject_sum_ && post_op.is_sum(false, false)) {
+            idx_to_sum_injector_.at(i).compute_vector_range(
+                    vmm_idxs, rhs_arg_params);
+        }
+    });
+}
+
+template <typename Vmm>
 void jit_uni_postops_injector_t<Vmm>::prepare_table(bool gen_table) {
     for (auto &alg_elt_inject : alg_to_eltwise_injector_)
         alg_elt_inject.second.prepare_table(gen_table);
@@ -185,6 +394,53 @@ void jit_uni_postops_injector_t<Vmm>::compute_vector(int idx,
 template <typename Vmm>
 void jit_uni_postops_injector_t<Vmm>::compute_vector(int idx) {
     compute_vector_range({idx});
+}
+
+template <typename Vmm>
+void jit_uni_postops_injector_t<Vmm>::compute_vector(int idx,
+        const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+        const depthwise_injector::dynamic_params_t &ddp,
+        const quantization_injector::dynamic_params_t &qdp) {
+    compute_vector_range({idx}, rhs_arg_params, ddp, qdp);
+}
+
+template <typename Vmm>
+void jit_uni_postops_injector_t<Vmm>::compute_vector(int idx,
+        const depthwise_injector::dynamic_params_t &ddp,
+        const quantization_injector::dynamic_params_t &qdp, bool is_broadcast) {
+    compute_vector_range({idx}, binary_injector::rhs_arg_dynamic_params_t(),
+            ddp, qdp, is_broadcast);
+}
+
+template <typename Vmm>
+void jit_uni_postops_injector_t<Vmm>::push_post_ops_data_on_stack(
+        const Xbyak::Reg64 &post_ops_data_reg, std::size_t post_ops_data_offset,
+        const Xbyak::Reg64 &aux_reg0, const Xbyak::Reg64 &aux_reg1) {
+    for (int i = 0; i < post_ops_.len(); i++) {
+        if (post_ops_.entry_[i].is_depthwise()
+                || post_ops_.entry_[i].is_quantization()) {
+            post_ops_pointers_count_++;
+        }
+    }
+
+    if (post_ops_pointers_count_ != 0) {
+        host_->sub(host_->rsp, post_ops_pointers_count_ * sizeof(float *));
+
+        host_->mov(
+                aux_reg0, host_->ptr[post_ops_data_reg + post_ops_data_offset]);
+        for (size_t i = 0; i < post_ops_pointers_count_; i++) {
+            host_->mov(aux_reg1, host_->ptr[aux_reg0 + i * sizeof(float *)]);
+            host_->mov(host_->ptr[host_->rsp + i * sizeof(float *)], aux_reg1);
+        }
+    }
+}
+
+template <typename Vmm>
+void jit_uni_postops_injector_t<Vmm>::reset_stack_pointer() {
+    if (post_ops_pointers_count_ != 0) {
+        host_->add(host_->rsp, post_ops_pointers_count_ * sizeof(float *));
+        post_ops_pointers_count_ = 0;
+    }
 }
 
 template <typename Vmm>
@@ -390,6 +646,12 @@ bool post_ops_ok(const post_ops_ok_args_t &post_ops_ok_args) {
                         }
                         return ok;
                     }
+                    break;
+                case depthwise:
+                    if (entry.is_depthwise()) return true;
+                    break;
+                case quantization:
+                    if (entry.is_quantization()) return true;
                     break;
                 default: assert(!"Unhandled post_op type");
             }
