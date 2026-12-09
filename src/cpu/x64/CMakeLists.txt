@@ -20,6 +20,11 @@ file(GLOB_RECURSE SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/*.[ch]pp
     )
 
+# TEMPORARY (harness P1): the OV fork softmax kernels are not ported to the
+# isa-less jit_generator yet (package P2 re-enables them together with their
+# registration in cpu_softmax_list.cpp).
+list(FILTER SOURCES EXCLUDE REGEX ".*/jit_uni_fork_softmax.*")
+
 if(NOT DNNL_X64_USE_ZEN)
     file(GLOB_RECURSE SOURCES_ZENDNN ${CMAKE_CURRENT_SOURCE_DIR}/zen64/*)
     foreach(f ${SOURCES_ZENDNN})
@@ -110,3 +115,4 @@ endif()
 
 set_property(GLOBAL APPEND PROPERTY DNNL_LIB_DEPS
     $<TARGET_OBJECTS:${OBJ_LIB}>)
+enable_conditional_compilation4(${OBJ_LIB})
