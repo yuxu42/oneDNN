@@ -404,6 +404,10 @@ struct brgemm_desc_t {
     // `with_weights_scale_adjust` is controlled by the implementation and not
     // by kernel API.
     bool with_weights_scale_adjust = false;
+    // Weights decompression (OpenVINO fork). Declared by the P1 bridge since a
+    // carried avx10.2 fix reads it, filled by the brgemm weights decompression
+    // port.
+    bool with_grouped_wei_decomp = false;
     brgemm_kernel_innermost_loop_t innermost_loop = brgemm_ld_loop_innermost;
     bool is_M_tail = false;
     bool interleave_tilestores_ = false;

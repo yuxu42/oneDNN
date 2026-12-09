@@ -576,6 +576,13 @@ public:
         vmovlps(x, addr);
     }
 
+    void uni_vmovdqu(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2) {
+        if (is_valid_isa(avx2))
+            vmovdqu(x1, x2);
+        else
+            movdqu(x1, x2);
+    }
+
     void uni_vmovdqu(const Xbyak::Address &addr, const Xbyak::Xmm &x) {
         if (is_valid_isa(avx2))
             vmovdqu(addr, x);
@@ -594,13 +601,6 @@ public:
             vmovdqu(x, addr);
         else
             movdqu(x, addr);
-    }
-
-    void uni_vmovdqu(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2) {
-        if (is_valid_isa(avx2))
-            vmovdqu(x1, x2);
-        else
-            movdqu(x1, x2);
     }
 
     void uni_vmovdqu(const Xbyak::Ymm &x, const Xbyak::Address &addr) {
@@ -2085,11 +2085,6 @@ public:
             if (x1.getIdx() != x2.getIdx()) movdqa(x1, x2);
             pand(x1, op);
         }
-    }
-
-    void uni_vpand(const Xbyak::Ymm &x1, const Xbyak::Ymm &x2,
-            const Xbyak::Operand &op = Xbyak::Operand()) {
-        vpand(x1, x2, op);
     }
 
     void uni_vcmpgtps(const Xbyak::Ymm &x1, const Xbyak::Ymm &x2,
