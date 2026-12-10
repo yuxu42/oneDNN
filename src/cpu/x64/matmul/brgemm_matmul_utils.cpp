@@ -393,6 +393,9 @@ brgemm_matmul_conf_utils_t::brgemm_matmul_conf_utils_t(
     , f32_with_f4_wei_dt(everyone_is(f32, bgmmc.src_dt, bgmmc.dst_dt)
               && bgmmc.wei_dt == data_type::f4_e2m1)
     , weights_decompression_support(f32_with_f4_wei_dt
+              // [FORK] f4_e2m1 with an xf16 source (s8 surrogate), the
+              // quantization is fully defined by the e8m0 scales.
+              || bgmmc.wei_unpack_src_dt == data_type::f4_e2m1
               || (one_of(bgmmc.wei_dt, u8, s8, u4, s4)
                       && one_of(attr.fpmath_.mode_, fpmath_mode::bf16,
                               fpmath_mode::f16, fpmath_mode::strict,
@@ -452,9 +455,11 @@ brgemm_matmul_conf_utils_t::brgemm_matmul_conf_utils_t(
     , blocked_48n_B_layout_tag(pick_blocked_B_layout(48))
     , blocked_32n_B_layout_tag(pick_blocked_B_layout(32))
     , blocked_16n_B_layout_tag(pick_blocked_B_layout(16))
-    , blocked_B_layouts_allowed(!utils::one_of(format_tag::undef,
-              blocked_64n_B_layout_tag, blocked_48n_B_layout_tag,
-              blocked_32n_B_layout_tag, blocked_16n_B_layout_tag))
+    // [FORK] Surrogate (unpacked) sub-byte weights are always plain.
+    , blocked_B_layouts_allowed(bgmmc.wei_unpack_src_dt == data_type::undef
+              && !utils::one_of(format_tag::undef, blocked_64n_B_layout_tag,
+                      blocked_48n_B_layout_tag, blocked_32n_B_layout_tag,
+                      blocked_16n_B_layout_tag))
     , n_blk_fixed((!B_any_layout) && blocked_B_layouts_allowed)
     , isa_(isa) {}
 
@@ -695,8 +700,16 @@ status_t brgemm_matmul_conf_utils_t::set_or_check_B_tag(memory_desc_t &B_md,
             // Do not switch a small-M input to packed after batch merging.
             const bool allow_packed_f4 = f4_packed_B_layout_allowed()
                     && (init_n_tag || bgmmc.blocked_B);
+            // Per-(M, N) compensation of 8-bit weights (grouped int8
+            // quantization with zero points) reads column sums of plain
+            // weights: blocked int8 weights carry their compensation in the
+            // md instead and the implementation is rejected for them. Pick a
+            // plain layout for `any` so that OV-style dynamic quantization
+            // with u8/s8 weights and zero points does not end up in ref.
+            const bool per_mn_comp_needs_plain_B
+                    = bgmmc.with_per_mn_compensation && !bgmmc.is_int4_weights;
             const bool allow_blocked = blocked_B_layouts_allowed
-                    && !bgmmc.is_runtime_N
+                    && !bgmmc.is_runtime_N && !per_mn_comp_needs_plain_B
                     && (bgmmc.wei_packed_elems_per_byte == 1 || allow_packed_f4
                             || is_int4_blocked_B_supported());
             bgmmc.wei_tag = allow_blocked
@@ -2226,6 +2239,34 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
     bgmmc.wei_dt = weights_d.data_type();
     bgmmc.orig_wei_dt = weights_d.data_type();
 
+    // [FORK] u2 / u3 weights and f4_e2m1 weights with an xf16 source have no
+    // copy-B decoding: they are expanded to an 8-bit surrogate at execution
+    // time (see `unpack_sub_byte_weights()` in brgemm_matmul.cpp) and then use
+    // the u8 / s8 weights decompression flow. f4_e2m1 holds 2 * value in s8
+    // (all e2m1 magnitudes are integers when doubled) and its e8m0 scales are
+    // converted to f32 (and halved) in a scratchpad buffer.
+    {
+        const auto user_wei_dt = bgmmc.wei_dt;
+        const bool unpack_u2_u3 = one_of(user_wei_dt, u2, u3)
+                && one_of(bgmmc.src_dt, bf16, f16, f32);
+        const bool unpack_f4
+                = user_wei_dt == f4_e2m1 && one_of(bgmmc.src_dt, bf16, f16);
+        if (unpack_u2_u3 || unpack_f4) {
+            VCONDCHECK_BG(!weights_d.has_runtime_dims_or_strides(),
+                    VERBOSE_RUNTIMEDIM_UNSUPPORTED);
+            VCONDCHECK_BG(!src_d.has_runtime_dims_or_strides()
+                            && !dst_d.has_runtime_dims_or_strides(),
+                    VERBOSE_RUNTIMEDIM_UNSUPPORTED);
+            VCONDCHECK_BG(weights_d.format_kind() == format_kind::any
+                            || (weights_d.is_blocking_desc()
+                                    && weights_d.is_dense()),
+                    VERBOSE_UNSUPPORTED_TAG);
+            bgmmc.wei_unpack_src_dt = user_wei_dt;
+            bgmmc.wei_unpack_nelems = weights_d.nelems();
+            bgmmc.wei_dt = bgmmc.orig_wei_dt = unpack_f4 ? s8 : u8;
+        }
+    }
+
     bgmmc.with_reduce = mmd.reduce_desc.format_kind != format_kind::undef;
     bgmmc.reduce_dt
             = bgmmc.with_reduce ? mmd.reduce_desc.data_type : data_type::undef;
@@ -2703,7 +2744,34 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
 
     bgmmc.wei_k_blk = get_wei_k_blk(bgmmc.wei_dt);
 
+    const bool is_f4_surrogate = bgmmc.wei_unpack_src_dt == data_type::f4_e2m1;
+    const bool is_fp8_cvt_scales = bgmmc.is_xf16_fp8 && bgmmc.with_wei_scales
+            && one_of(bgmmc.wei_scales_dt, bf16, f16, e8m0);
+    if (is_f4_surrogate || is_fp8_cvt_scales) {
+        // [FORK] Scales that the copy-B kernels do not read natively are
+        // converted to f32 before the copy-B kernels read them.
+        VCONDCHECK_BG(bgmmc.with_wei_scales
+                        && IMPLICATION(is_f4_surrogate,
+                                bgmmc.wei_scales_dt == e8m0 && !has_wei_zp),
+                VERBOSE_UNSUPPORTED_SCALES_CFG);
+        const dim_t num_k_groups = bgmmc.is_wei_scale_per_k
+                ? utils::div_up(bgmmc.K, bgmmc.wei_scales_k_gsize)
+                : 1;
+        const dim_t n_factor = bgmmc.is_wei_scale_per_n ? bgmmc.N : 1;
+        const dim_t b_factor
+                = bgmmc.wei_scales_batch_stride > 0 ? bgmmc.batch : 1;
+        bgmmc.wei_unpack_scales_nelems = num_k_groups * n_factor * b_factor;
+        bgmmc.wei_scales_cvt_src_dt = bgmmc.wei_scales_dt;
+        bgmmc.wei_scales_cvt_factor = is_f4_surrogate ? 0.5f : 1.f;
+        bgmmc.wei_scales_dt = f32;
+        bgmmc.wei_scales_dt_sz = types::data_type_size(f32);
+    }
+
     VCHECK_BG(bm_conf_utils.set_or_check_B_tag(weights_md, helper),
+            VERBOSE_UNSUPPORTED_TAG);
+
+    VCONDCHECK_BG(IMPLICATION(bgmmc.wei_unpack_src_dt != data_type::undef,
+                          !bm_conf_utils.get_blocked_B()),
             VERBOSE_UNSUPPORTED_TAG);
 
     bgmmc.req_wei_vnni_downconvert = bm_conf_utils.wei_down_convert_to_vnni();
@@ -3493,6 +3561,17 @@ void init_scratchpad(memory_tracking::registrar_t &scratchpad,
 
     if (bgmmc.with_per_mn_compensation)
         brgemm_matmul_per_mn_comp_t::book_scratchpad(scratchpad, bgmmc);
+
+    if (bgmmc.wei_unpack_src_dt != data_type::undef) {
+        // 64 extra bytes keep vectorized tails of the unpacking in bounds.
+        scratchpad.book(key_brgemm_primitive_decomp_buf,
+                static_cast<size_t>(bgmmc.wei_unpack_nelems) + 64,
+                default_data_align, 64);
+    }
+    if (bgmmc.wei_unpack_scales_nelems > 0)
+        scratchpad.book(key_decompression_scales,
+                static_cast<size_t>(bgmmc.wei_unpack_scales_nelems),
+                sizeof(float), 64);
 
     if (isa_has_tile_accumulators(bgmmc.isa))
         scratchpad.book(key_conv_amx_tile_buffer,
