@@ -16,6 +16,7 @@
 
 #include "common/c_types_map.hpp"
 #include "common/dnnl_thread.hpp"
+#include "common/float8.hpp"
 #include "common/memory_tracking.hpp"
 #include "common/tag_traits.hpp"
 #include "common/type_helpers.hpp"
@@ -51,6 +52,87 @@ using namespace nstl;
 
 using namespace data_type;
 namespace {
+
+// [FORK] Expands dense sub-byte weights to one byte per element (see
+// `wei_unpack_src_dt` in brgemm_matmul_conf_t):
+// - u2: four elements per byte, element 0 in the lowest bits;
+// - u3: eight elements per three bytes, little-endian bit stream (nibble8_t);
+// - f4_e2m1: two elements per byte (low nibble first), written as the s8
+//   value 2 * x (all e2m1 magnitudes {0, .5, 1, 1.5, 2, 3, 4, 6} are
+//   integers when doubled).
+void unpack_sub_byte_weights(data_type_t dt, const uint8_t *src, uint8_t *dst,
+        dim_t nelems) {
+    static constexpr int8_t f4_e2m1_x2[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1,
+            -2, -3, -4, -6, -8, -12};
+    // Multiple of 8: chunk borders are aligned to all packing granularities.
+    constexpr dim_t chunk = 1 << 15;
+    const dim_t n_chunks = div_up(nelems, chunk);
+    const dim_t nbytes_u3 = div_up(nelems * 3, 8);
+    parallel_nd(n_chunks, [&](dim_t c) {
+        const dim_t beg = c * chunk;
+        const dim_t end = nstl::min(beg + chunk, nelems);
+        switch (dt) {
+            case data_type::u2:
+                for (dim_t i = beg; i < end; i++)
+                    dst[i] = (src[i >> 2] >> ((i & 3) << 1)) & 0x3;
+                break;
+            case data_type::u3: {
+                dim_t i = beg;
+                for (; i + 8 <= end; i += 8) {
+                    const uint8_t *p = src + (i >> 3) * 3;
+                    const uint32_t w = static_cast<uint32_t>(p[0])
+                            | (static_cast<uint32_t>(p[1]) << 8)
+                            | (static_cast<uint32_t>(p[2]) << 16);
+                    for (int j = 0; j < 8; j++)
+                        dst[i + j] = static_cast<uint8_t>((w >> (3 * j)) & 0x7);
+                }
+                // Partial last group: do not read past the packed data.
+                for (; i < end; i++) {
+                    const dim_t bit = 3 * i;
+                    const dim_t byte = bit >> 3;
+                    uint32_t w = src[byte];
+                    if (byte + 1 < nbytes_u3)
+                        w |= static_cast<uint32_t>(src[byte + 1]) << 8;
+                    dst[i] = static_cast<uint8_t>((w >> (bit & 7)) & 0x7);
+                }
+                break;
+            }
+            case data_type::f4_e2m1:
+                for (dim_t i = beg; i < end; i++) {
+                    const uint8_t nib = (src[i >> 1] >> ((i & 1) << 2)) & 0xf;
+                    dst[i] = static_cast<uint8_t>(f4_e2m1_x2[nib]);
+                }
+                break;
+            default: assert(!"unsupported sub-byte weights data type");
+        }
+    });
+}
+
+// [FORK] Converts weights scales that the copy-B kernels cannot read natively
+// to f32 (and applies the conversion factor, 0.5 for the f4_e2m1 surrogate
+// that holds 2 * value).
+void convert_wei_scales_to_f32(data_type_t dt, const void *src, float *dst,
+        dim_t nelems, float factor) {
+    parallel_nd(nelems, [&](dim_t i) {
+        float v = 0.f;
+        switch (dt) {
+            case data_type::e8m0:
+                v = static_cast<float>(float8_e8m0_t(
+                        reinterpret_cast<const uint8_t *>(src)[i], true));
+                break;
+            case data_type::bf16:
+                v = static_cast<float>(
+                        reinterpret_cast<const bfloat16_t *>(src)[i]);
+                break;
+            case data_type::f16:
+                v = static_cast<float>(
+                        reinterpret_cast<const float16_t *>(src)[i]);
+                break;
+            default: assert(!"unsupported wei_scales data type");
+        }
+        dst[i] = factor * v;
+    });
+}
 
 dim_t get_brg_batchsize(
         const brgemm_matmul_conf_t &bgmmc, bool is_bs_tail, bool is_K_tail) {
@@ -141,8 +223,18 @@ int brgemm_matmul_base_t::pd_t::get_brg_kernel_idx(bool is_bs_tail,
 status_t brgemm_matmul_base_t::pd_t::init(
         const engine_t *engine, cpu_isa_t isa) {
     const auto src_dt = src_md_.data_type;
-    const auto wei_dt = weights_md_.data_type;
     const auto dst_dt = dst_md_.data_type;
+    // [FORK] u2 / u3 weights and f4_e2m1 weights with an xf16 source are
+    // expanded to an 8-bit surrogate before the brgemm execution (see
+    // init_brgemm_matmul_conf()). The checks below treat them as u8 / s8
+    // weights decompression.
+    const auto user_wei_dt = weights_md_.data_type;
+    const bool is_wei_unpack
+            = (one_of(user_wei_dt, u2, u3) && one_of(src_dt, bf16, f16, f32))
+            || (user_wei_dt == f4_e2m1 && one_of(src_dt, bf16, f16));
+    const auto wei_dt = !is_wei_unpack ? user_wei_dt
+            : user_wei_dt == f4_e2m1   ? data_type_t(s8)
+                                       : data_type_t(u8);
 
     const bool is_f32 = everyone_is(f32, src_dt, wei_dt, dst_dt);
     const bool is_int8 = one_of(src_dt, u8, s8) && wei_dt == s8
@@ -237,8 +329,13 @@ status_t brgemm_matmul_base_t::pd_t::init(
             VDISPATCH_MATMUL(one_of(scales_dt, undef, f32)
                             || (supports_xf16_scales
                                     && one_of(scales_dt, bf16, f16))
-                            || (is_f32_with_f4_wei && arg == DNNL_ARG_WEIGHTS
-                                    && scales_dt == e8m0),
+                            || ((is_f32_with_f4_wei
+                                        || user_wei_dt == f4_e2m1)
+                                    && arg == DNNL_ARG_WEIGHTS
+                                    && scales_dt == e8m0)
+                            // [FORK] converted to f32 before copy-B
+                            || (is_xf16_fp8 && arg == DNNL_ARG_WEIGHTS
+                                    && one_of(scales_dt, bf16, f16, e8m0)),
                     VERBOSE_UNSUPPORTED_SCALES_CFG);
         }
         // The driver reads destination scales as float to compute the reciprocal.
@@ -694,6 +791,27 @@ struct brgemm_matmul_base_t::brg_matmul_exec_ctx_t {
                 const float *, DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC);
         wei_scales_ = CTX_IN_MEM(
                 const float *, DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS);
+
+        // [FORK] sub-byte weights are expanded to the surrogate data type and
+        // non-native weights scales are converted to f32 once per execution,
+        // the rest of the flow works on the converted data.
+        if (bgmmc.wei_unpack_src_dt != data_type::undef) {
+            auto *unpacked = scratchpad.template get<char>(
+                    key_brgemm_primitive_decomp_buf);
+            unpack_sub_byte_weights(bgmmc.wei_unpack_src_dt,
+                    reinterpret_cast<const uint8_t *>(data_B_ptr_),
+                    reinterpret_cast<uint8_t *>(unpacked),
+                    bgmmc.wei_unpack_nelems);
+            data_B_ptr_ = unpacked;
+        }
+        if (bgmmc.wei_unpack_scales_nelems > 0) {
+            auto *scales_f32
+                    = scratchpad.template get<float>(key_decompression_scales);
+            convert_wei_scales_to_f32(bgmmc.wei_scales_cvt_src_dt, wei_scales_,
+                    scales_f32, bgmmc.wei_unpack_scales_nelems,
+                    bgmmc.wei_scales_cvt_factor);
+            wei_scales_ = scales_f32;
+        }
         dst_scales_ = CTX_IN_MEM(
                 const float *, DNNL_ARG_ATTR_SCALES | DNNL_ARG_DST);
         dst_scales_inv_ = scratchpad.template get<float>(key_matmul_dst_scales);
