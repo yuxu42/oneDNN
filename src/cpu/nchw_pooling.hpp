@@ -50,6 +50,9 @@ struct nchw_pooling_fwd_t : public primitive_t {
                             alg_kind::pooling_avg_include_padding,
                             alg_kind::pooling_avg_exclude_padding),
                     VERBOSE_BAD_ALGORITHM);
+            VDISPATCH_POOLING(
+                    memory_desc_wrapper(dst_md()).is_dense(false),
+                    VERBOSE_UNSUPPORTED_SPARSE_CFG);
 
             const data_type_t d_type = src_md()->data_type;
             VDISPATCH_POOLING(utils::one_of(d_type, data_type::f32,
