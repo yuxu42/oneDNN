@@ -125,6 +125,9 @@ struct simple_sparse_reorder_v0_impl<SIMPLE_SPARSE_REORDER_V0_TEMPL_CALL,
                 output_d.sparse_desc().encoding == sparse_encoding::packed,
                 VERBOSE_UNSUPPORTED_FEATURE,
                 "only sparse_encoding::packed is supported for dst");
+        VDISPATCH_REORDER_IC(output_d.sparse_desc().nnz == 0,
+                VERBOSE_UNSUPPORTED_FEATURE,
+                "packed v0 requires a descriptor without nnz metadata");
         // VDISPATCH_REORDER_IC(output_d.blocking_desc().inner_nblks > 0,
         //         VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "dst");
         // VDISPATCH_REORDER_IC(output_d.blk_size() % 64 == 0,
