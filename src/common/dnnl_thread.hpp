@@ -699,38 +699,9 @@ if (ithr_ && itt_enable) itt::primitive_task_end(task_primitive_log_kind);
     tbb::parallel_for(
 0, nthr, [&](int ithr) { f(ithr, nthr); });
 #elif DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-using namespace dnnl::impl::threadpool_utils;
-dnnl::threadpool_interop::threadpool_iface *tp = get_active_threadpool();
-if (!tp || dnnl_in_parallel()) {
-threadpool_utils::deactivate_threadpool();
-for (int ithr = 0; ithr < nthr; ithr++) {
-f(ithr, nthr);
-}
-threadpool_utils::activate_threadpool(tp);
-} else {
-bool async = tp->get_flags()
-    & dnnl::threadpool_interop::threadpool_iface::ASYNCHRONOUS;
-counting_barrier_t b;
-if (async) b.init(nthr);
-tp->parallel_for(nthr, [&, tp](int ithr, int nthr) {
-bool is_master = threadpool_utils::get_active_threadpool() == tp;
-if (!is_master) {
-    threadpool_utils::activate_threadpool(tp);
-#if defined(DNNL_ENABLE_ITT_TASKS)
-    if (itt_enable) itt::primitive_task_start(task_primitive_kind, task_primitive_log_kind);
-#endif
-}
-f(ithr, nthr);
-if (!is_master) {
-#if defined(DNNL_ENABLE_ITT_TASKS)
-    if (itt_enable) itt::primitive_task_end(task_primitive_log_kind);
-#endif
-    threadpool_utils::deactivate_threadpool();
-}
-if (async) b.notify();
-});
-if (async) b.wait();
-}
+    // Delegate to upstream's capture-safe threadpool implementation. Legacy
+    // callers only differ in threading API shape, not execution semantics.
+    parallel(nthr, std::forward<F>(f));
 #endif
 #endif
 }
