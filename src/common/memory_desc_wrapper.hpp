@@ -372,31 +372,25 @@ struct memory_desc_wrapper {
             return cublaslt_blocked_desc().size;
         } else if (is_zen_packed_desc()) {
             return zen_packed_desc().size;
-        } else if (is_sparse_desc()) {
-            if (sparse_desc().encoding == sparse_encoding::packed) {
-                // Only  2D tensors are supported at this point.
-                assert(ndims() == 2);
-                // Only OI16i64o4i is supported at this point.
-                // assert(matches_tag(format_tag::OI16i64o4i)); - TODO: enable for sparse packed.
-                const size_t metadata = padded_dims()[0] * padded_dims()[1] / 64
-                        * sizeof(uint64_t);
-                using comp_tile_len_type = int;
-                auto comp_tile_data_size = static_cast<size_t>(
-                        ceil(static_cast<float>(
-                                     padded_dims()[0] * padded_dims()[1])
-                                / (64 * 64 * (64 / sizeof(comp_tile_len_type))))
-                        * 64);
-                return comp_tile_data_size
-                        + (padded_dims()[0] * padded_dims()[1]
-                                * data_type_size())
-                        + metadata + 1000;
-                // todo: [av] why 1000?
-            } else {
-                printf("encoding:%d\n", (int)sparse_desc().encoding),
-                        fflush(stdout);
-                assert(!"unknown sparse encoding");
-                return 0;
-            }
+        } else if (is_sparse_desc()
+                && sparse_desc().encoding == sparse_encoding::packed
+                && sparse_desc().nnz == 0) {
+            // Only 2D tensors are supported at this point.
+            assert(ndims() == 2);
+            // Only OI16i64o4i is supported at this point.
+            // assert(matches_tag(format_tag::OI16i64o4i)); - TODO: enable for sparse packed.
+            const size_t metadata = padded_dims()[0] * padded_dims()[1] / 64
+                    * sizeof(uint64_t);
+            using comp_tile_len_type = int;
+            auto comp_tile_data_size = static_cast<size_t>(
+                    ceil(static_cast<float>(padded_dims()[0] * padded_dims()[1])
+                            / (64 * 64
+                                    * (64 / sizeof(comp_tile_len_type))))
+                    * 64);
+            return comp_tile_data_size
+                    + (padded_dims()[0] * padded_dims()[1] * data_type_size())
+                    + metadata + 1000;
+            // todo: [av] why 1000?
         } else if (is_blocking_desc()) {
             const size_t max_size = span();
 
