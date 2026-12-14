@@ -871,7 +871,7 @@ public:
 
     void uni_vhsubps(const Xbyak::Xmm &x, const Xbyak::Xmm &x2,
                      const Xbyak::Operand &op) {
-        if (is_valid_isa(avx)) {
+        if (is_valid_isa(avx2)) {
             vhsubps(x, x2, op);
         } else {
             if (!x.isEqualIfNotInherited(x2)) {
@@ -983,7 +983,7 @@ public:
 
     void uni_vaddsubps(const Xbyak::Xmm &x, const Xbyak::Operand &op1,
                        const Xbyak::Operand &op2) {
-        if (is_valid_isa(avx)) {
+        if (is_valid_isa(avx2)) {
             vaddsubps(x, op1, op2);
         } else {
             if (!x.isEqualIfNotInherited(op1)) {
@@ -1653,7 +1653,7 @@ public:
 
     void uni_cmpneqps(const Xbyak::Xmm &x1, const Xbyak::Xmm &x2,
             const Xbyak::Operand &op) {
-        if (is_valid_isa(avx))
+        if (is_valid_isa(avx2))
             vcmpneqps(x1, x2, op);
         else {
             if (x1.getIdx() != x2.getIdx()) uni_vmovups(x1, x2);
@@ -1782,7 +1782,7 @@ public:
     }
 
     void uni_vcvttps2dq(const Xbyak::Xmm &x, const Xbyak::Operand &op) {
-        if (is_valid_isa(avx))
+        if (is_valid_isa(avx2))
             vcvttps2dq(x, op);
         else
             cvttps2dq(x, op);
