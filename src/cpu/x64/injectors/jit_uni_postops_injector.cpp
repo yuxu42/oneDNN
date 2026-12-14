@@ -226,19 +226,43 @@ void jit_uni_postops_injector_t<Vmm>::compute_vector_range(
 template <typename Vmm>
 void jit_uni_postops_injector_t<Vmm>::compute_vector_range(
         const injector_utils::vmm_index_set_t &vmm_idxs,
-        const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params) {
+        const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+        const injector_utils::vmm_index_set_t &vmm_aux_indices) {
+    const cpu_isa_t isa = host_->max_cpu_isa();
+    if (!vmm_aux_indices.empty()) {
+        JIT_ASSERT(vmm_aux_indices.size()
+                        == (size_t)aux_vec_count(post_ops_, isa, is_fwd_,
+                                aux_vecs_t::all)
+                && "postops injector: wrong number of auxiliary vmms");
+        for (const auto idx : vmm_aux_indices)
+            JIT_ASSERT(vmm_idxs.count(idx) == 0
+                    && "postops injector: an auxiliary vmm is in the set");
+        for (const auto &rhs : rhs_arg_params.preloaded_rhs)
+            JIT_ASSERT(vmm_aux_indices.count(rhs.second) == 0
+                    && "postops injector: an auxiliary vmm holds an argument");
+    }
+    const int helper_vmm_idx
+            = vmm_aux_indices.empty() ? -1 : *vmm_aux_indices.begin();
     binary_injector_utils::for_each_post_op_with_rhs_arg_idx(post_ops_,
             [&](int i, const post_ops_t::entry_t &post_op, int rhs_arg_idx) {
-        if (post_op.is_eltwise())
-            alg_to_eltwise_injector_.at(i).compute_vector_range(vmm_idxs);
-        else if (post_op.is_like_binary())
-            binary_injector_->compute_vector_range(
-                    vmm_idxs, rhs_arg_idx, post_op, rhs_arg_params);
-        else if (inject_sum_ && post_op.is_sum(false, false))
+        if (post_op.is_eltwise()) {
+            const int n_aux = vmm_aux_indices.empty()
+                    ? 0
+                    : jit_uni_eltwise_injector_t<Vmm>::aux_vecs_count(isa,
+                              post_op.eltwise.alg, is_fwd_,
+                              post_op.eltwise.alpha);
+            const injector_utils::vmm_index_set_t eltwise_aux_indices(
+                    vmm_aux_indices.begin(),
+                    std::next(vmm_aux_indices.begin(), n_aux));
+            alg_to_eltwise_injector_.at(i).compute_vector_range(
+                    vmm_idxs, eltwise_aux_indices);
+        } else if (post_op.is_like_binary()) {
+            binary_injector_->compute_vector_range(vmm_idxs, rhs_arg_idx,
+                    post_op, rhs_arg_params, helper_vmm_idx);
+        } else if (inject_sum_ && post_op.is_sum(false, false)) {
             idx_to_sum_injector_.at(i).compute_vector_range(
-                    vmm_idxs, rhs_arg_params);
-        // A sum entry falls through when `inject_sum_` is unset. The kernel
-        // applies it itself in that case.
+                    vmm_idxs, rhs_arg_params, helper_vmm_idx);
+        }
     });
 }
 template <typename Vmm>

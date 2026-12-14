@@ -120,7 +120,8 @@ public:
     // ordered set of vector registers' indexes.
     // @rhs_arg_params: see jit_uni_binary_injector description
     void compute_vector_range(const injector_utils::vmm_index_set_t &vmm_idxs,
-            const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params);
+            const binary_injector::rhs_arg_dynamic_params_t &rhs_arg_params,
+            const injector_utils::vmm_index_set_t &vmm_aux_indices = {});
     void compute_vector_range(const injector_utils::vmm_index_set_t &vmm_idxs);
 
     // Generates code of post_ops chain injected to host primitive. Applied to
