@@ -175,7 +175,8 @@ jit_uni_postops_injector_t<Vmm>::jit_uni_postops_injector_t(
     , host_(host)
     , binary_injector_(nullptr)
     , inject_sum_(inject_sum)
-    , dst_d_(types::zero_md()) {
+    , dst_d_(types::zero_md())
+    , is_fwd_(eltwise_static_params.is_fwd) {
     assert(!inject_sum && "sum injection requires the binary injector");
     MAYBE_UNUSED(inject_sum_);
 

@@ -39,7 +39,11 @@ namespace cpu {
 namespace x64 {
 namespace injector {
 
-int aux_vec_count(const post_ops_t &post_ops, cpu_isa_t isa, bool is_fwd);
+// The vmms `aux_vec_count()` counts.
+enum class aux_vecs_t { eltwise, all };
+
+int aux_vec_count(const post_ops_t &post_ops, cpu_isa_t isa, bool is_fwd,
+        aux_vecs_t which = aux_vecs_t::eltwise);
 
 // Accumulators that hold destination vectors of one channel position, see
 // jit_uni_postops_injector_t::compute_vector_range_per_oc().
