@@ -101,6 +101,9 @@ struct jit_uni_i8i8_pooling_fwd_ker_t : public jit_generator_t {
     Reg64 aux_reg_src_w = rbx;
 
     Reg64 reg_tmp = rdx; // only used during mask init and store
+    Reg64 reg_oc_off = reg_tmp;
+    Reg64 reg_d_weights = aux_reg_src_h;
+    Reg64 reg_d_bias = aux_reg_src_w;
     Reg64 reg_src_safe_access = rbp;
     Reg64 reg_dst_safe_access = rsi;
 
@@ -133,6 +136,7 @@ struct jit_uni_i8i8_pooling_fwd_ker_t : public jit_generator_t {
     Xmm xreg_mask_2_hi = xreg(7); // similar to xreg_mask_hi
 
     Vmm vreg_mask_q = vreg(4); // "avg" - 1/4 part for non-zero tails
+    Vmm vreg_mask_dst_f32 = vreg(13); // mixed-type masked f32 stores on AVX2
     Mmx mmx_dst_i8 = Mmx(
             0); // "avg" - Mmx reg for masked store results of s8/u8 operations
     Mmx mmx_full_msk = Mmx(
@@ -142,6 +146,9 @@ struct jit_uni_i8i8_pooling_fwd_ker_t : public jit_generator_t {
     jit_pool_conf_t jpp;
     std::unique_ptr<injector::jit_uni_postops_injector_t<Vmm>>
             postops_injector_;
+
+    Vmm vmm_d_weights = vreg(utils::one_of(isa, avx2) ? 14 : 30);
+    Vmm vmm_d_bias = vreg(utils::one_of(isa, avx2) ? 15 : 31);
 
     enum : int { max_vidx_base = utils::one_of(isa, avx2) ? 8 : 3 };
     //"avg" pool uses more registers for unrolling.
@@ -288,10 +295,13 @@ struct jit_uni_i8i8_pooling_fwd_ker_t : public jit_generator_t {
                     use_exact_tail_scalar_bcast};
             const binary_injector::static_params_t bsp {
                     reg_param, get_supported_bcast_strategies(), rhs_sp};
+            const quantization_injector::static_params_t qsp {
+                    vmm_d_weights.getIdx(), vmm_d_bias.getIdx(),
+                    reg_d_weights, reg_d_bias};
 
             postops_injector_ = utils::make_unique<
                     injector::jit_uni_postops_injector_t<Vmm>>(
-                    this, jpp.post_ops, bsp, /* inject_sum = */ false);
+                    this, jpp.post_ops, bsp, qsp, /* inject_sum = */ false);
         }
     }
 };
@@ -749,6 +759,20 @@ void jit_uni_i8i8_pooling_fwd_ker_t<avx2>::store_dst_avg_op(
     };
 
     switch (jpp.dst_dt) {
+        case f32:
+            if (masked) {
+                const bool mixed_dt = sizeof_src_dt() != sizeof_dst_dt();
+                if (mixed_dt) {
+                    load_vreg_mask_q(ll);
+                    vpmovsxbd(vreg_mask_dst_f32, vreg_mask_q);
+                }
+                const Vmm &mask
+                        = mixed_dt ? vreg_mask_dst_f32 : vreg_mask;
+                vpmaskmovd(ptr[reg_ptr_dst_i8 + offset], mask,
+                        vreg_dst_f32(jj, ll));
+            } else
+                vmovups(ptr[reg_ptr_dst_i8 + offset], vreg_dst_f32(jj, ll));
+            break;
         case s32:
             if (masked) {
                 vpmaskmovd(ptr[reg_ptr_dst_i8 + offset], vreg_mask,
@@ -770,10 +794,14 @@ void jit_uni_i8i8_pooling_fwd_ker_t<avx512_core>::store_dst_avg_op(
     // Don't generate useless code
     if (masked && !msk) return;
 
-    const Vmm &vr_dst
-            = masked ? vreg_dst_s32(jj, ll) | mask(ll) : vreg_dst_s32(jj, ll);
+    const Vmm vr_dst = jpp.dst_dt == f32
+            ? (masked ? vreg_dst_f32(jj, ll) | mask(ll)
+                      : vreg_dst_f32(jj, ll))
+            : (masked ? vreg_dst_s32(jj, ll) | mask(ll)
+                      : vreg_dst_s32(jj, ll));
 
     switch (jpp.dst_dt) {
+        case f32:
         case s32: vmovups(ptr[reg_ptr_dst_i8 + offset], vr_dst); break;
         case s8: vpmovsdb(ptr[reg_ptr_dst_i8 + offset], vr_dst); break;
         case u8: vpmovusdb(ptr[reg_ptr_dst_i8 + offset], vr_dst); break;
@@ -977,6 +1005,8 @@ void jit_uni_i8i8_pooling_fwd_ker_t<isa>::compute_avg_step(
         }
     }
 
+    if (jpp.with_quantization) push(reg_oc_off);
+
     mov(aux_reg_src_d, reg_ptr_src_i8);
     xor_(reg_kd_index, reg_kd_index);
     L(l_kd);
@@ -1016,6 +1046,8 @@ void jit_uni_i8i8_pooling_fwd_ker_t<isa>::compute_avg_step(
         jl(l_kd, T_NEAR);
     }
 
+    if (jpp.with_quantization) pop(reg_oc_off);
+
     for (int jj = 0; jj < ur_c; jj++) {
         for (int ll = 0; ll < num_ll; ll++) {
             const bool masked = jj == ur_c - 1 && c_tail;
@@ -1038,12 +1070,32 @@ void jit_uni_i8i8_pooling_fwd_ker_t<isa>::compute_avg_step(
                             rhs_arg_params.vmm_tail_idx_.emplace(
                                     reg_dst_f32.getIdx());
                     }
-                    postops_injector_->compute_vector(
-                            reg_dst_f32.getIdx(), rhs_arg_params);
+
+                    if (jpp.with_quantization) {
+                        static constexpr int vlen_size_elem
+                                = cpu_isa_traits_t<isa>::vlen / sizeof(float);
+                        const std::map<size_t, int> vmm_idx_off {
+                                {reg_dst_f32.getIdx(),
+                                        (ll + jj) * vlen_size_elem
+                                                * sizeof(float)}};
+                        const depthwise_injector::dynamic_params_t ddp {
+                                vmm_d_weights.getIdx(), vmm_d_bias.getIdx(),
+                                reg_d_weights, reg_d_bias, reg_oc_off,
+                                vmm_idx_off, this->rsp};
+                        const quantization_injector::dynamic_params_t qdp {
+                                reg_oc_off, vmm_idx_off, jpp.dst_dt,
+                                this->rsp};
+                        postops_injector_->compute_vector(reg_dst_f32.getIdx(),
+                                rhs_arg_params, ddp, qdp);
+                    } else {
+                        postops_injector_->compute_vector(
+                                reg_dst_f32.getIdx(), rhs_arg_params);
+                    }
                 }
 
-                saturate_cvt_f32(
-                        reg_dst_f32, vreg_zeros, vreg_ubound, jpp.dst_dt);
+                if (jpp.dst_dt != f32)
+                    saturate_cvt_f32(reg_dst_f32, vreg_zeros, vreg_ubound,
+                            jpp.dst_dt);
 
                 // A NaN from post ops is converted to INT_MIN by cvtps2dq.
                 // vpmovusdb (AVX512) would store it as 255, while AVX2 packing
@@ -1080,12 +1132,15 @@ void jit_uni_i8i8_pooling_fwd_ker_t<isa>::compute_c_block() {
     int c_tail = jpp.c_tail;
 
     xor_(c_iter, c_iter);
+    if (jpp.with_quantization) xor_(reg_oc_off, reg_oc_off);
     if (c_steps > 0) {
         L(l_main_loop);
         {
             compute_step(ur_c, 0);
             add(reg_ptr_src_i8, ur_c * c_block * sizeof_src_dt());
             add(reg_ptr_dst_i8, ur_c * c_block * sizeof_dst_dt());
+            if (jpp.with_quantization)
+                add(reg_oc_off, ur_c * c_block * sizeof(float));
             inc(c_iter);
             cmp(c_iter, c_steps);
             jl(l_main_loop, T_NEAR);
@@ -1313,6 +1368,11 @@ void jit_uni_i8i8_pooling_fwd_ker_t<isa>::generate() {
     mov(rcx, rdi);
 #endif
 
+    if (jpp.with_quantization && postops_injector_)
+        postops_injector_->push_post_ops_data_on_stack(reg_param,
+                GET_OFF(post_ops_binary_rhs_arg_vec), reg_ptr_src_i8,
+                reg_ptr_dst_i8);
+
 #define READ_PARAM(reg, field) \
     mov(reg, ptr[reg_param + offsetof(jit_uni_i8i8_pool_call_params_t, field)])
     READ_PARAM(reg_ptr_src_i8, src_i8);
@@ -1338,6 +1398,8 @@ void jit_uni_i8i8_pooling_fwd_ker_t<isa>::generate() {
     compute_c_block();
 
     emms();
+    if (jpp.with_quantization && postops_injector_)
+        postops_injector_->reset_stack_pointer();
     postamble();
 
     if (jpp.with_eltwise && postops_injector_)
@@ -1467,22 +1529,31 @@ status_t jit_uni_i8i8_pooling_fwd_ker_t<isa>::init_post_ops_conf(
     jpp.with_postops = false;
     jpp.with_eltwise = false;
     jpp.with_binary = false;
+    jpp.with_quantization = false;
 
     if (post_ops.len() == 0) return status::success;
 
     jpp.with_eltwise = post_ops.find(primitive_kind::eltwise) != -1;
     jpp.with_binary = post_ops.find(primitive_kind::binary) != -1;
-    jpp.with_postops = jpp.with_eltwise || jpp.with_binary;
+    jpp.with_quantization
+            = post_ops.find(primitive_kind::quantization) != -1;
+    jpp.with_postops
+            = jpp.with_eltwise || jpp.with_binary || jpp.with_quantization;
 
     VDISPATCH_POOLING_IC(jpp.with_postops, VERBOSE_UNSUPPORTED_POSTOP);
+    VDISPATCH_POOLING_IC(!jpp.with_quantization
+                    || utils::one_of(jpp.alg,
+                            alg_kind::pooling_avg_include_padding,
+                            alg_kind::pooling_avg_exclude_padding),
+            VERBOSE_BAD_ALGORITHM);
 
     jpp.post_ops = post_ops;
 
     using namespace injector;
-    const bool po_ok = post_ops_ok(post_ops_ok_args_t(isa, {binary, eltwise},
-            post_ops, &dst_d, false /*sum_at_pos_0_only*/,
-            false /*sum_requires_scale_one*/, false /*sum_requires_zp_zero*/,
-            false /*sum_requires_same_params*/,
+    const bool po_ok = post_ops_ok(post_ops_ok_args_t(isa,
+            {binary, eltwise, quantization}, post_ops, &dst_d,
+            false /*sum_at_pos_0_only*/, false /*sum_requires_scale_one*/,
+            false /*sum_requires_zp_zero*/, false /*sum_requires_same_params*/,
             get_supported_bcast_strategies()));
 
     // Verbose is reported inside `post_ops_ok`.

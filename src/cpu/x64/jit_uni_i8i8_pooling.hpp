@@ -59,7 +59,15 @@ struct jit_uni_i8i8_pooling_fwd_t : public primitive_t {
             VDISPATCH_POOLING(utils::one_of(src_md()->data_type, data_type::s32,
                                       data_type::s8, data_type::u8),
                     VERBOSE_UNSUPPORTED_DT);
-            VDISPATCH_POOLING(src_md()->data_type == dst_md()->data_type,
+            // The fork supports different source and destination data types
+            // for avg pooling with legacy quantization post-ops.
+            VDISPATCH_POOLING(src_md()->data_type == dst_md()->data_type
+                            || (utils::one_of(desc()->alg_kind,
+                                        alg_kind::pooling_avg_include_padding,
+                                        alg_kind::pooling_avg_exclude_padding)
+                                    && utils::one_of(dst_md()->data_type,
+                                            data_type::u8, data_type::s8,
+                                            data_type::f32)),
                     VERBOSE_INCONSISTENT_DT, "src", "dst");
             VDISPATCH_POOLING(!is_dilated(), VERBOSE_UNSUPPORTED_FEATURE,
                     "does not support dilations");
