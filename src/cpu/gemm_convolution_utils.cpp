@@ -1165,9 +1165,9 @@ status_t init_conf(conv_gemm_conf_t &jcp,
 
         VDISPATCH_CONV_IC(
                 post_ops_ok(post_ops_ok_args_t(x64::avx512_core,
-                        {binary, eltwise, sum}, attr.post_ops_, &dst_d,
-                        sum_at_pos_0_only, sum_requires_scale_one,
-                        sum_requires_zp_zero)),
+                        {binary, eltwise, sum, prelu, depthwise, quantization},
+                        attr.post_ops_, &dst_d, sum_at_pos_0_only,
+                        sum_requires_scale_one, sum_requires_zp_zero)),
                 VERBOSE_UNSUPPORTED_POSTOP);
     }
 #endif
@@ -1179,6 +1179,9 @@ status_t init_conf(conv_gemm_conf_t &jcp,
     const int binary_ind = jcp.post_ops.find(primitive_kind::binary);
     const int prelu_ind = jcp.post_ops.find(primitive_kind::prelu);
     jcp.with_binary = !everyone_is(-1, binary_ind, prelu_ind);
+    jcp.with_depthwise = jcp.post_ops.find(primitive_kind::depthwise) != -1;
+    jcp.with_quantization
+            = jcp.post_ops.find(primitive_kind::quantization) != -1;
     const int sum_ind = jcp.post_ops.find(primitive_kind::sum);
     jcp.with_sum = sum_ind != -1;
 

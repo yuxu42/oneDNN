@@ -478,7 +478,9 @@ bool ref_post_ops_t::post_ops_ok(const post_ops_t &po) {
                 if (!ref_binary_scalar_t::data_type_ok(e)) return false;
                 break;
             case primitive_kind::eltwise:
-            case primitive_kind::prelu: break;
+            case primitive_kind::prelu:
+            case primitive_kind::depthwise:
+            case primitive_kind::quantization: break;
             default: return false;
         }
     }

@@ -94,7 +94,8 @@ struct ref_post_ops_t {
 
     static bool primitive_kind_ok(const post_ops_t &po) {
         using namespace primitive_kind;
-        return po.has_default_values({binary, eltwise, prelu, sum});
+        return po.has_default_values(
+                {binary, eltwise, prelu, sum, depthwise, quantization});
     }
 
     static bool post_ops_ok(const post_ops_t &po);
