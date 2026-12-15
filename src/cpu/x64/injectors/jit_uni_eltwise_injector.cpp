@@ -2870,6 +2870,7 @@ void jit_uni_eltwise_injector_t<Wmm>::register_table_entries() {
 
 template struct jit_uni_eltwise_injector_t<Zmm>;
 template struct jit_uni_eltwise_injector_t<Ymm>;
+template struct jit_uni_eltwise_injector_t<Xmm>;
 
 } // namespace x64
 } // namespace cpu

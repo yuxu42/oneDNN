@@ -1385,20 +1385,24 @@ status_t jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_conf(jit_conv_conf_t &jcp,
     VDISPATCH_CONV_IC(!(is_3d && jcp.is_depthwise), VERBOSE_UNSUPPORTED_FEATURE,
             "unsupported depthwise implementation for 3D convolution");
 
+    const bool is_avx2 = isa == avx2;
     if (jcp.is_depthwise) {
-        jcp.ch_block = 8;
+        jcp.ch_block = is_avx2 ? 8 : 4;
         jcp.ic_block = 1;
         jcp.oc_block = 1;
     } else {
         jcp.ch_block = 1;
-        jcp.ic_block = 8;
-        jcp.oc_block = 8;
+        jcp.ic_block = is_avx2 ? 8 : 4;
+        jcp.oc_block = is_avx2 ? 8 : 4;
 
-        // Grouped convolutions don't support channel padding, only non-grouped
-        // ones are padded to the block.
         if (jcp.ngroups == 1) {
             jcp.oc = rnd_up(jcp.oc, jcp.oc_block);
             jcp.ic = rnd_up(jcp.ic, jcp.ic_block);
+        } else if (jcp.ic % jcp.ic_block != 0
+                || jcp.oc % jcp.oc_block != 0) {
+            // Grouped convolutions cannot pad channels. The AVX2 four-channel
+            // fallback is also valid for SSE's XMM kernel.
+            jcp.oc_block = jcp.ic_block = 4;
         }
         VDISPATCH_CONV_IC(
                 !(jcp.ic % jcp.ic_block != 0 || jcp.oc % jcp.oc_block != 0),
@@ -1423,14 +1427,31 @@ status_t jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_conf(jit_conv_conf_t &jcp,
         const int c_mask = 0x1,
                   g_mask = 0x3; // mask for i/o-channel and ngroups
         format_tag_t wei_tag;
-        if (is_1d) {
-            wei_tag = with_groups ? jcp.is_depthwise ? Goiw8g : gOIw2i8o4i
-                                  : OIw2i8o4i;
+        if (jcp.ic_block == 8 || jcp.ch_block == 8) {
+            if (is_1d) {
+                wei_tag = with_groups ? jcp.is_depthwise ? Goiw8g : gOIw2i8o4i
+                                      : OIw2i8o4i;
+            } else if (is_2d) {
+                wei_tag = with_groups
+                        ? jcp.is_depthwise ? Goihw8g : gOIhw2i8o4i
+                        : OIhw2i8o4i;
+            } else {
+                wei_tag = with_groups
+                        ? jcp.is_depthwise ? Goidhw8g : gOIdhw2i8o4i
+                        : OIdhw2i8o4i;
+            }
+        } else if (is_avx2) {
+            assert(with_groups && jcp.ic_block == 4);
+            wei_tag = is_3d ? gOIdhw4o4i : is_2d ? gOIhw4o4i : gOIw4o4i;
+        } else if (is_1d) {
+            wei_tag = with_groups ? jcp.is_depthwise ? Goiw4g : gOIw4o4i
+                                  : OIw4o4i;
         } else if (is_2d) {
-            wei_tag = with_groups ? jcp.is_depthwise ? Goihw8g : gOIhw2i8o4i
-                                  : OIhw2i8o4i;
+            wei_tag = with_groups ? jcp.is_depthwise ? Goihw4g : gOIhw4o4i
+                                  : OIhw4o4i;
         } else {
-            wei_tag = with_groups ? gOIdhw2i8o4i : OIdhw2i8o4i;
+            wei_tag = with_groups ? jcp.is_depthwise ? Goidhw4g : gOIdhw4o4i
+                                  : OIdhw4o4i;
         }
         memory_desc_t want_wei_md = weights_md;
         CHECK_BOOL(memory_desc_init_by_tag(want_wei_md, wei_tag));
@@ -1656,7 +1677,10 @@ void jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_scratchpad(
 }
 
 template struct jit_uni_x8s8s32x_fwd_kernel_vmm_t<avx2, Ymm>;
+template struct jit_uni_x8s8s32x_fwd_kernel_vmm_t<avx2, Xmm>;
+template struct jit_uni_x8s8s32x_fwd_kernel_vmm_t<sse41, Xmm>;
 template struct jit_uni_x8s8s32x_fwd_kernel_t<avx2>;
+template struct jit_uni_x8s8s32x_fwd_kernel_t<sse41>;
 
 } // namespace x64
 } // namespace cpu

@@ -2664,9 +2664,11 @@ status_t init_1x1_conf(jit_brgemm_conv_conf_t &jcp, cpu_isa_t isa,
         const dim_t ic_block = nstl::min<dim_t>(jcp.acc_simd_w, n_vnni_blocks)
                 * jcp.vnni_block;
 
-        jcp.extendable_k = jcp.ic > jcp.simd_w && jcp.ic % jcp.simd_w;
-
-        const bool do_zeropad = !jcp.is_bf32 && !jcp.extendable_k
+        // Keep the padded 1x1 path for AMX BF16/INT8 tails. The generic
+        // extendable-K path does not produce valid AMX tile dimensions for
+        // all 1x1 descriptors (for example IC=67, OC=63), so retain the
+        // established zero-padding policy here.
+        const bool do_zeropad = !jcp.is_bf32
                 && (jcp.ic % jcp.vnni_block != 0 || jcp.ic > ic_block);
         if (do_zeropad) jcp.ic = utils::rnd_up(jcp.ic, ic_block);
         const auto ic_padded_block = jcp.simd_w;

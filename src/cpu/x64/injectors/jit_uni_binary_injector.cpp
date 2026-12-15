@@ -3388,6 +3388,18 @@ static Xbyak::uint8 MM_SHUFFLE(
 }
 
 static void execute_broadcast_f32_tail_avx(jit_generator_t *host,
+        const Xbyak::Zmm &vmm, const Xbyak::Address &rhs_addr, int tail_size) {
+    assert(!"AVX-512 uses the opmask broadcast tail path");
+}
+
+static void execute_broadcast_f32_tail_avx(jit_generator_t *host,
+        const Xbyak::Xmm &vmm, const Xbyak::Address &rhs_addr, int tail_size) {
+    assert(tail_size > 0 && tail_size <= 4);
+    host->uni_vmovss(vmm, rhs_addr);
+    host->uni_vshufps(vmm, vmm, vmm, 0);
+}
+
+static void execute_broadcast_f32_tail_avx(jit_generator_t *host,
         const Xbyak::Ymm &vmm, const Xbyak::Address &rhs_addr, int tail_size) {
 
     const auto vmm_idx = vmm.getIdx();
@@ -3882,6 +3894,7 @@ bool jit_uni_binary_injector_t<Vmm>::preload_per_oc_rhs(int vmm_idx,
 
 template class jit_uni_binary_injector_t<Xbyak::Zmm>;
 template class jit_uni_binary_injector_t<Xbyak::Ymm>;
+template class jit_uni_binary_injector_t<Xbyak::Xmm>;
 
 #undef VCHECK_BIN_INJ_BOOL
 
