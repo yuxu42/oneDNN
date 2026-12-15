@@ -85,6 +85,12 @@ private:
     constexpr static int reg_dw_binary_output_off = 3 * reg64_size_;
     constexpr static int stack_space_needed = 4 * reg64_size_;
 
+    reg64_t reg_oc_off = load_loop_iter;
+    reg64_t reg_d_weights = aux_reg_bcast_data;
+    reg64_t reg_d_bias = reduce_loop_iter;
+    ymm_t ymm_d_weights = ymm_t(14);
+    ymm_t ymm_d_bias = ymm_t(15);
+
     ymm_t vreg_bcast = ymm_t(15);
     ymm_t vtmp = ymm_t(14);
 

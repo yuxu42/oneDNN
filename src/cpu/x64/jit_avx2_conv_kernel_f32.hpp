@@ -80,6 +80,13 @@ private:
 
     Xbyak::Ymm ytmp = Xbyak::Ymm(14);
 
+    reg64_t reg_d_weights = imm_addr64;
+    reg64_t reg_d_bias = ki_iter;
+    int base_post_ops_data_offset = 0;
+    constexpr static int reg64_size = sizeof(int64_t);
+    Xbyak::Ymm ymm_d_weights = Xbyak::Ymm(14);
+    Xbyak::Ymm ymm_d_bias = Xbyak::Ymm(15);
+
     inline void oh_step_unroll_kw(
             int ur_w, int pad_l, int pad_r, int oc_blocks);
     inline void oh_step_nopad(int ur_w, int pad_l, int pad_r, int oc_blocks);

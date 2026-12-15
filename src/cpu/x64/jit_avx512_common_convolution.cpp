@@ -284,6 +284,9 @@ void jit_avx512_common_convolution_fwd_t::execute_forward_1d(
                         ic_work = utils::this_block_size(icb * jcp.ic_block,
                                 jcp.ic, icb_step * jcp.ic_block);
                     }
+                    par_conv.oc_off = oc_off_idx
+                            * (is_dst_layout_nxc ? 1 : jcp.oc_block)
+                            * sizeof(float);
                     jit_conv_ker_pipeline_ow_thr(jit_ker, par_conv, src_w,
                             dst_w, wht_w, bias_w, static_cast<int>(icb), 1,
                             static_cast<int>(owb), static_cast<int>(ic_work),
@@ -445,6 +448,9 @@ void jit_avx512_common_convolution_fwd_t::execute_forward_2d(
                                     + i_t_overflow * dilate_h * src_h_stride;
                             auto aux_wht = wht_w + i_t_overflow * wht_h_stride;
 
+                            par_conv.oc_off = oc_off_idx
+                                    * (is_dst_layout_nxc ? 1 : jcp.oc_block)
+                                    * sizeof(float);
                             jit_conv_ker_pipeline_ow_thr(jit_ker, par_conv,
                                     aux_src, dst_c, aux_wht, bias_w,
                                     static_cast<int>(icb),
@@ -616,6 +622,9 @@ void jit_avx512_common_convolution_fwd_t::execute_forward_3d(
                                 dilate_h);
                         dim_t kh_padding = nstl::max<dim_t>(
                                 0, jcp.kh - i_t_overflow - i_b_overflow);
+                        par_conv.oc_off = oc_off_idx
+                                * (is_dst_layout_nxc ? 1 : jcp.oc_block)
+                                * sizeof(float);
                         jit_conv_3d_ker_pipeline_ow_thr(jit_ker, par_conv,
                                 src_c + i_t_overflow * dilate_h * src_h_stride,
                                 dst_c, wht_w + i_t_overflow * wht_h_stride,
