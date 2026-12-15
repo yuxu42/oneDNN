@@ -458,10 +458,17 @@ void jit_uni_postops_injector_t<Vmm>::push_post_ops_data_on_stack(
 
         host_->mov(
                 aux_reg0, host_->ptr[post_ops_data_reg + post_ops_data_offset]);
-        for (size_t i = 0; i < post_ops_pointers_count_; i++) {
-            host_->mov(aux_reg1, host_->ptr[aux_reg0 + i * sizeof(float *)]);
-            host_->mov(host_->ptr[host_->rsp + i * sizeof(float *)], aux_reg1);
-        }
+        size_t legacy_ptr_idx = 0;
+        binary_injector_utils::for_each_post_op_with_rhs_arg_idx(post_ops_,
+                [&](int, const post_ops_t::entry_t &post_op,
+                        int rhs_arg_idx) {
+            if (!post_op.is_depthwise() && !post_op.is_quantization()) return;
+            host_->mov(aux_reg1,
+                    host_->ptr[aux_reg0 + rhs_arg_idx * sizeof(float *)]);
+            host_->mov(host_->ptr[host_->rsp
+                              + legacy_ptr_idx++ * sizeof(float *)],
+                    aux_reg1);
+        });
     }
 }
 

@@ -281,6 +281,8 @@ void jit_avx512_core_bf16_1x1_convolution_fwd_t::execute_forward_thr(
         p.post_ops_binary_rhs_arg_vec = post_ops_binary_rhs_arg_vec;
         p.dst_orig = static_cast<const char *>(p.output_data)
                 - dst_off * dst_d.data_type_size();
+        p.oc_off = oc_off_idx
+                * (is_dst_layout_nxc ? 1 : jcp.oc_block) * sizeof(float);
 
         (*kernel_)(&p);
     };
@@ -392,6 +394,7 @@ void jit_avx512_core_bf16_1x1_convolution_fwd_t::execute_forward_thr(
             par_conv_dw.post_ops_binary_rhs_arg_vec
                     = post_ops_binary_rhs_arg_vec_dw;
             par_conv_dw.dst_orig = dst;
+            par_conv_dw.oc_off = ch * jcp_dw->ch_block * sizeof(float);
 
             (*kernel_dw_)(&par_conv_dw);
 
@@ -472,17 +475,20 @@ void jit_avx512_core_bf16_1x1_convolution_bwd_data_t::execute_backward_data(
     auto diff_src = CTX_OUT_MEM(char *, DNNL_ARG_DIFF_SRC);
     const auto &scratchpad = ctx.get_scratchpad_grantor();
     const auto &jcp = kernel_->jcp;
+    const auto post_ops_binary_rhs_arg_vec
+            = binary_injector::prepare_binary_args(jcp.post_ops, ctx);
     parallel(jcp.nthr, [= COMPAT_THIS_CAPTURE](const int ithr, const int nthr) {
         assert(nthr == jcp.nthr);
-        execute_backward_data_thr(
-                ithr, nthr, diff_dst, weights, diff_src, scratchpad);
+        execute_backward_data_thr(ithr, nthr, diff_dst, weights, diff_src,
+                scratchpad, post_ops_binary_rhs_arg_vec.data());
     });
 }
 
 void jit_avx512_core_bf16_1x1_convolution_bwd_data_t::execute_backward_data_thr(
         const int ithr, const int nthr, const diff_dst_data_t *diff_dst,
         const wei_data_t *weights, char *diff_src,
-        const memory_tracking::grantor_t &scratchpad) const {
+        const memory_tracking::grantor_t &scratchpad,
+        const void *post_ops_binary_rhs_arg_vec) const {
 
     const memory_desc_wrapper diff_dst_d(pd()->diff_dst_md());
     const memory_desc_wrapper weights_d(pd()->weights_md(0));
@@ -598,6 +604,9 @@ void jit_avx512_core_bf16_1x1_convolution_bwd_data_t::execute_backward_data_thr(
         const size_t str_size = jcp.bcast_dim * max_load_per_thread;
         p.store_buffer = store_buffer + ithr * str_size
                 + data_blk_off(diff_src_d, 0, 0, id, ih, iw);
+        p.oc_off = ic_off_idx
+                * (is_dsrc_layout_nxc ? 1 : jcp.ic_block) * sizeof(float);
+        p.post_ops_binary_rhs_arg_vec = post_ops_binary_rhs_arg_vec;
         (*kernel_)(&p);
         if (pd()->rtus_.reduce_src_) (*rtus_driver_)(&rp);
     };
