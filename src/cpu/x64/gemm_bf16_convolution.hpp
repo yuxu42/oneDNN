@@ -173,16 +173,22 @@ private:
         Xbyak::Reg64 reg_len = r8;
         Xbyak::Reg64 reg_tmp = rcx; // intentional for shifting purposes
         Xbyak::Reg64 reg_rem_mask = r9;
-        Xbyak::Opmask kreg_rem_mask = k1;
+        // Depthwise PReLU uses k1 internally; keep the tail mask separate.
+        Xbyak::Opmask kreg_rem_mask = k3;
         Xbyak::Reg64 reg_oc_iter = r11;
         Xbyak::Reg64 reg_len_iter = r12;
         Xbyak::Reg64 reg_dst_str = r13;
         Xbyak::Reg64 reg_acc_str = r14;
+        Xbyak::Reg64 reg_oc_offset = r10;
+        Xbyak::Reg64 reg_d_weights = r9;
+        Xbyak::Reg64 reg_d_bias = r15;
 
         Xbyak::Reg64 reserved_eltwise_gpr = r10;
         Xbyak::Opmask reserved_eltwise_maskr = k2;
 
         Xbyak::Zmm vreg_sum_scale, vreg_bias;
+        int vreg_d_weights_idx_ = -1;
+        int vreg_d_bias_idx_ = -1;
 
         Xbyak::Zmm bf16_emu_reserv_1 = Xbyak::Zmm(27);
         Xbyak::Zmm bf16_emu_reserv_2 = Xbyak::Zmm(28);
