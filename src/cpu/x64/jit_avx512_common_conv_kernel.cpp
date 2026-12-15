@@ -75,7 +75,7 @@ inline status_t init_tag(format_tag_t &tag, memory_desc_t &md,
 }
 
 inline bool is_1stconv(const jit_conv_conf_t &jcp) {
-    return one_of(jcp.ic, 1, 3);
+    return one_of(jcp.ic, 1, 2, 3);
 }
 
 inline bool is_ow_threading_on(const jit_conv_conf_t &jcp) {
@@ -945,10 +945,8 @@ status_t jit_avx512_common_conv_fwd_kernel_t::init_conf(jit_conv_conf_t &jcp,
     if (src_md.format_kind == format_kind::any)
         CHECK(memory_desc_init_by_tag(src_md, src_tag));
     else
-        // OV also uses a plain channel-last/first source with a blocked destination and
-        // expected the legacy AVX-512 direct JIT path for it (common 3D plain-to-blocked case).
-        VDISPATCH_CONV_IC(curr_src_tag == src_tag || (jcp.is_1stconv && curr_src_tag == dat_tag_ncx),
-                VERBOSE_UNSUPPORTED_TAG_S, "src");
+        VDISPATCH_CONV_IC(
+                curr_src_tag == src_tag, VERBOSE_UNSUPPORTED_TAG_S, "src");
     jcp.src_tag = src_tag;
 
     if (dst_md.format_kind == format_kind::any)
