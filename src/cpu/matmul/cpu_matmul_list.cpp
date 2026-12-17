@@ -31,6 +31,7 @@
 
 #if DNNL_X64
 #include "cpu/x64/matmul/brgemm_matmul.hpp"
+#include "cpu/x64/matmul/woq_decode_matmul.hpp"
 #include "cpu/x64/matmul/jit_uni_sparse_matmul.hpp"
 #if DNNL_X64_USE_ZEN
 #include "cpu/x64/zen64/matmul/zen_lowp_matmul.hpp"
@@ -86,6 +87,7 @@ constexpr impl_list_item_t impl_list[] = REG_MATMUL_P({
         CPU_INSTANCE_AARCH64(brgemm_matmul_t<sve_128>)
         CPU_INSTANCE_X64_ZEN(zen_lowp_matmul_t)
         CPU_INSTANCE_X64_ZEN(zen_matmul_t)
+        CPU_INSTANCE_AVX512(woq_decode_matmul_t)
         CPU_INSTANCE_AMX(brgemm_matmul_t<avx10_2_ace>)
         CPU_INSTANCE_AMX(brgemm_matmul_t<avx10_2_amx_2>)
         CPU_INSTANCE_AMX(brgemm_matmul_t<avx512_core_amx_fp16>)

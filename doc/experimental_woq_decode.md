@@ -1,0 +1,60 @@
+# Experimental small-M weights-only matmul
+
+This is an **opt-in implementation prototype, not a decode performance fix**.
+Set `ONEDNN_EXPERIMENTAL_WOQ_DECODE=1` before creating a primitive descriptor
+for development/testing. Normal dispatch is unchanged when the variable is
+absent or differs from `1`. This variable is experimental and not a stable API.
+
+The `woq_decode:avx512_core_bf16` primitive retains compressed weights throughout
+execution, decompresses only register-sized blocks, rounds weights to BF16, and
+computes using AVX512 BF16 dot products. It does not allocate an expanded B
+scratchpad or persist expanded weights. Per-worker temporary storage holds only
+up to 64 FP32 output accumulators, independent of K and N. Two FP32 reduction
+streams per row remove dot-product dependencies; results need not be bitwise
+identical to the existing buffered implementation.
+
+## Admission and fallback
+
+- AVX512 BF16 support, and a compiler with the corresponding intrinsics (tested
+  with GCC 11 on Sapphire Rapids; no Windows or other-ISA performance claims).
+- BF16 source/destination, integer-to-BF16 conversion permitted by fpmath attrs.
+- Static M=1..4, K>=128 divisible by 4, N>=16.
+- Rank 2 or rank 3 with batch=1; canonical plain source/destination.
+- Canonical compressed `BA16a64b4a` / `aCB16b64c4b` weights. Any weights are
+  assigned this layout. Exact descriptor equality rejects submemory, offsets,
+  custom strides, padding of plain tensors, and additional metadata.
+- U4 weights with K-group128 FP32 scales, per-N (group N=1); K must be divisible
+  by128. U8 weights with per-N FP32 scales, or matching K-group128 scales.
+- Optional S32 zero-points with the same mask/groups as scales, applied before
+  scaling. Other zero-point modes/types fall through.
+- Optional per-N FP32/BF16 bias and supported eltwise-only post-ops. Binary/sum,
+  source/destination quantization, reductions, dynamic shapes, other data types,
+  and unsupported descriptors fall through to existing matmul implementations.
+- M>=5 and prefill remain on existing dispatch, including AMX where supported.
+
+## Focused correctness tests
+
+```sh
+ONEDNN_EXPERIMENTAL_WOQ_DECODE=1 ONEDNN_VERBOSE=1 \
+  build-decode/tests/benchdnn/benchdnn --matmul --mode=C \
+  --batch=tests/benchdnn/inputs/matmul/harness_woq_decode
+ONEDNN_EXPERIMENTAL_WOQ_DECODE=1 ONEDNN_VERBOSE=1 \
+  build-decode/tests/benchdnn/benchdnn --matmul --mode=C \
+  --batch=tests/benchdnn/inputs/matmul/harness_woq_decode_fallback
+```
+
+## Status and next work
+
+Correctness is verified with benchdnn, independent double-accumulation references,
+N-tail and K-tail cases, and a protected compressed-weight allocation. In the
+controlled one-thread M=1 U4 1024x3584 microbenchmark, the prototype is **slower**:
+599.28us versus468.04us existing matmul (median of five alternating invocations,
+100 cold-weight executions per invocation). Hence it is not enabled by default.
+No model accuracy/TPOT gate is changed, and no end-to-end improvement is claimed.
+
+Next: improve register-block scheduling/decompression throughput (consider the
+existing old-fork register-decompression JIT body, within Matmul only), then
+validate all representative shapes at1/16/48 threads and M1/2/4, bias/post-ops,
+large-M dispatch/performance, and model-level accuracy/TPOT before selecting a
+production default. Moving scale/ZP algebra after grouped accumulation requires
+fresh independent numerical validation, because it changes weight rounding.

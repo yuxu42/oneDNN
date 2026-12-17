@@ -1,0 +1,20 @@
+# Unsupported attrs/layouts must retain existing matmul execution.
+--reset
+--dt=bf16:u4:bf16 --attr-scales=wei:3:f32:128x1 --attr-zero-points=wei:3:s32:128x1 --attr-fpmath=bf16:true
+--wtag=ab
+1x256:256x128
+--wtag=any --strides=260x1::132x1
+2x256:256x128
+--strides=::
+--wtag=any --attr-post-ops=sum
+1x256:256x128
+--attr-post-ops= --attr-zero-points=wei:common:2:s32
+1x256:256x128
+--attr-zero-points=wei:3:s32:64x1 --attr-scales=wei:3:f32:64x1
+1x256:256x128
+--reset
+--dt=bf16:u4:bf16 --attr-scales=wei:3:f32:128x1 --attr-fpmath=bf16:true
+1x256:256x123
+--reset
+--dt=bf16:u8:bf16 --attr-scales=wei:2:f32 --attr-fpmath=bf16:true
+1x132:132x123
