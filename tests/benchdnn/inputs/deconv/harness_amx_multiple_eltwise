@@ -1,0 +1,21 @@
+# Regression for legacy AMX int8 deconvolution with channel tails.
+# Run natively on an AMX host; --impl ensures fallback is not counted as pass.
+--reset
+--ctx-init=4 --ctx-exe=4
+--impl=jit_deconvolution:avx10_1_512_amx
+--dir=FWD_B,FWD_D
+--stag=nhwc --dtag=nhwc
+--dt=u8:s8:f32,s8:s8:f32,u8:s8:s8,s8:s8:u8,u8:s8:s32
+--attr-scales=wei:common:0.5,src:common:0.25+wei:per_oc+dst:common:2
+--attr-post-ops=relu+linear:2:1,linear:2:1+relu,relu+linear:2:1+clip:0:100
+mb1ic65oc33ih4oh7kh3sh2ph1
+mb1ic33oc17ih3oh5kh3sh2ph1
+
+# Retain the pre-existing sum/eltwise order and sum scale/zero-point support.
+# Nonzero sum zero-points require an integral destination in the public API.
+--dt=u8:s8:s8,s8:s8:u8,u8:s8:s32
+--attr-post-ops=sum:0.5:2+relu:0.1,relu:0.1+sum:0.5:2
+mb1ic65oc33ih4oh7kh3sh2ph1
+--dt=u8:s8:f32,s8:s8:f32
+--attr-post-ops=sum:0.5+relu,relu+sum:0.5
+mb1ic65oc33ih4oh7kh3sh2ph1

@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <queue>
+#include <vector>
 
 #include "common/c_types_map.hpp"
 #include "common/memory_tracking.hpp"
@@ -482,11 +483,15 @@ struct jit_avx512_core_amx_bwd_data_kernel_t : public jit_generator_t {
         : jit_generator_t(jit_name(), avx512_core_amx)
         , jcp(ajcp)
         , attr_(attr)
-        , eltwise_injector_(nullptr)
         , bwd_data_copy_kernel_(nullptr) {
-        if (jcp.with_eltwise)
-            eltwise_injector_ = utils::make_unique<
-                    jit_uni_eltwise_injector_t<Xbyak::Zmm>>(this, jcp.eltwise);
+        const auto &post_ops = attr_.post_ops_;
+        eltwise_injectors_.resize(post_ops.len());
+        for (int i = 0; i < post_ops.len(); ++i) {
+            if (post_ops.entry_[i].is_eltwise())
+                eltwise_injectors_[i] = utils::make_unique<
+                        jit_uni_eltwise_injector_t<Xbyak::Zmm>>(
+                        this, post_ops.entry_[i].eltwise);
+        }
         bwd_data_copy_kernel_ = utils::make_unique<
                 jit_avx512_core_amx_bwd_data_copy_kernel_t>(jcp);
     }
@@ -518,7 +523,8 @@ struct jit_avx512_core_amx_bwd_data_kernel_t : public jit_generator_t {
     }
 
 private:
-    std::unique_ptr<jit_uni_eltwise_injector_t<Xbyak::Zmm>> eltwise_injector_;
+    std::vector<std::unique_ptr<jit_uni_eltwise_injector_t<Xbyak::Zmm>>>
+            eltwise_injectors_;
     std::unique_ptr<jit_avx512_core_amx_bwd_data_copy_kernel_t>
             bwd_data_copy_kernel_;
 
@@ -592,7 +598,6 @@ private:
     void prepare_output();
     void init_runtime_counters(bool start_with_last_tile_block);
 
-    bool maybe_eltwise(int position);
     void cvt2ps(data_type_t type_in, const Xbyak::Zmm &ymm_in,
             const Xbyak::Operand &op, bool mask_flag = false);
     Xbyak::Ymm ymm_mask(
