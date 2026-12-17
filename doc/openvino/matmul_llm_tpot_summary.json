@@ -1,0 +1,37 @@
+{
+  "method": "mean of numeric iterations 1-5, excluding warmup/aggregate; median of 5 invocations",
+  "results": [
+    {
+      "series": "postfix-PA",
+      "variant": "OV_FP16-4BIT_DEFAULT",
+      "baseline_ms": 10.166554,
+      "candidate_ms": 12.49086,
+      "delta_ms": 2.324306,
+      "delta_pct": 22.862279588541014
+    },
+    {
+      "series": "postfix-PA",
+      "variant": "OV_FP16-INT8_ASYM",
+      "baseline_ms": 11.028376,
+      "candidate_ms": 12.250476,
+      "delta_ms": 1.222100000000001,
+      "delta_pct": 11.081413981532751
+    },
+    {
+      "series": "postfix-PA-rerun",
+      "variant": "OV_FP16-4BIT_DEFAULT",
+      "baseline_ms": 10.140058,
+      "candidate_ms": 12.580936,
+      "delta_ms": 2.4408779999999997,
+      "delta_pct": 24.07163746006187
+    },
+    {
+      "series": "postfix-PA-rerun",
+      "variant": "OV_FP16-INT8_ASYM",
+      "baseline_ms": 11.086666,
+      "candidate_ms": 12.299362,
+      "delta_ms": 1.212696000000001,
+      "delta_pct": 10.938328980055868
+    }
+  ]
+}
