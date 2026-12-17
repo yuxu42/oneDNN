@@ -65,7 +65,18 @@ controlled one-thread M=1 U4 1024x3584 microbenchmark, the prototype is **slower
 599.28us versus468.04us existing matmul (median of five alternating invocations,
 100 cold-weight executions per invocation). Hence it is not enabled by default.
 Selector2 separately passed 47 benchdnn cases and 35 independent protected-buffer
-highprecision references; its performance has not yet been measured. No model
+highprecision references. Five-round M1/1024x3584 microperformance is also
+negative: fused/existing1t U4=1.039,1t U8=1.706,48t U4=1.083,48t U8=1.416.
+U8 prototypes use4a packing while existing AMX uses2a; do not call that an
+identical-layout comparison. Neither selector meets the performance gate.
+
+Grouped reassociation additionally checks activations during source-sum
+computation and scales/ZP during existing vector loads. Nonfinite values or
+absolute magnitudes above1e6 use direct rounded register decompression, not
+expanded B. This conservative bound prevents unscaled intermediate overflow
+and preserves exceptional-value behavior. The guard separately passed47
+benchdnn cases,32 ordinary references and8 nonfinite/extreme protected-buffer
+references; the post-guard binary has not been timed. No model
 accuracy/TPOT gate is changed, and no end-to-end improvement is claimed.
 
 Next: improve register-block scheduling/decompression throughput (consider the

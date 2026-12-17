@@ -274,6 +274,22 @@ decode_grouped_block(const uint16_t *src, const uint8_t *wei,
         const __m512 z = zp ? _mm512_cvtepi32_ps(_mm512_maskz_loadu_epi32(
                                       mask, zp + g * N + n))
                             : _mm512_setzero_ps();
+        // Algebraic reassociation is unsafe for exceptional/extreme inputs.
+        // Fall back to direct register decompression for this complete block,
+        // never to expanded B. The conservative bound also prevents the
+        // unscaled q dot and asymmetric correction from overflowing FP32.
+        const __m512 abs_sc = _mm512_castsi512_ps(_mm512_and_si512(
+                _mm512_castps_si512(sc), _mm512_set1_epi32(0x7fffffff)));
+        const __m512 abs_z = _mm512_castsi512_ps(_mm512_and_si512(
+                _mm512_castps_si512(z), _mm512_set1_epi32(0x7fffffff)));
+        if ((_mm512_cmp_ps_mask(abs_sc, _mm512_set1_ps(1e6f), _CMP_NLE_UQ)
+                    | _mm512_cmp_ps_mask(
+                            abs_z, _mm512_set1_ps(1e6f), _CMP_NLE_UQ))
+                & mask) {
+            decode_block<M, u4>(
+                    src, wei, scale, zp, out, N, K, n, group_k, padded_k);
+            return;
+        }
 #pragma GCC unroll 4
         for (int m = 0; m < M; ++m) {
             const __m512 sum = _mm512_add_ps(acc0[m], acc1[m]);
@@ -301,7 +317,8 @@ status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
     CHECK(st);
     const auto *p = pd();
     float *src_sums = nullptr;
-    if (p->grouped_math) {
+    bool use_grouped = p->grouped_math;
+    if (use_grouped) {
         src_sums = ctx.get_scratchpad_grantor().get<float>(
                 memory_tracking::names::key_src_grouped_sum);
         const auto *bf_src = reinterpret_cast<const bfloat16_t *>(src);
@@ -311,8 +328,11 @@ status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
         for (dim_t m = 0; m < p->M; ++m)
             for (dim_t g = 0; g < ng; ++g) {
                 float sum = 0;
-                for (dim_t k = g * p->group_k; k < (g + 1) * p->group_k; ++k)
-                    sum += static_cast<float>(bf_src[m * p->K + k]);
+                for (dim_t k = g * p->group_k; k < (g + 1) * p->group_k; ++k) {
+                    const float v = static_cast<float>(bf_src[m * p->K + k]);
+                    if (!(v >= -1e6f && v <= 1e6f)) use_grouped = false;
+                    sum += v;
+                }
                 src_sums[m * ng + g] = sum;
             }
     }
@@ -320,7 +340,7 @@ status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
         float out[4 * 16];
         const dim_t padded_k = p->weights_md()->padded_dims[p->ndims() - 2];
 #define DECODE_TYPE(M, U4) \
-    if (p->grouped_math) \
+    if (use_grouped) \
         decode_grouped_block<M, U4>(src, wei, scale, zp, src_sums, out, p->N, \
                 p->K, nb * 16, p->group_k, padded_k); \
     else \
