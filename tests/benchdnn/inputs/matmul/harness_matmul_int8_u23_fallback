@@ -1,0 +1,35 @@
+# [FORK] Negative dispatch audit: these must NOT select brgemm.
+# Run separately from the passing optimized correctness batch.
+--reset
+--dt=s8:u2:f32,s8:u3:f32,u8:u2:f32,u8:u3:f32
+--wtag=ab
+--attr-scales=src:3:f32:1x64+wei:3:f32:128x1
+--attr-zero-points=wei:3:s32:128x1
+16x256:256x17
+--reset
+--dt=s8:u2:f32,s8:u3:f32
+--wtag=ab
+--attr-scales=src:3:f32:1x64+wei:3:f32:128x1
+# u3-typed ZPs are rejected by the public API; audit them separately.
+--attr-zero-points=wei:3:u2:128x1
+16x256:256x17
+--reset
+--dt=s8:u2:f32,s8:u3:f32
+--wtag=ab
+--attr-scales=src:3:f32:1x64+wei:3:f32:128x1
+--attr-zero-points=src:3:s8:1x64+wei:3:u8:128x1
+16x256:256x17
+--reset
+# Only one of two batch dimensions has quantization parameters.
+--dt=s8:u2:f32,s8:u3:f32
+--wtag=abcd
+--attr-scales=src:12:f32:1x64+wei:13:f32:128x1
+--attr-zero-points=wei:13:u8:128x1
+2x2x16x256:2x2x256x17
+--reset
+# No grouped attribute: INT8 x u8 surrogate remains outside this increment.
+--dt=s8:u2:f32,s8:u3:f32
+--wtag=ab
+--attr-scales=wei:per_oc:f32
+--attr-zero-points=wei:per_oc:u8
+16x256:256x17

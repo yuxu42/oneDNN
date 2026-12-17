@@ -226,11 +226,12 @@ status_t brgemm_matmul_base_t::pd_t::init(
     const auto dst_dt = dst_md_.data_type;
     // [FORK] u2 / u3 weights and f4_e2m1 weights with an xf16 source are
     // expanded to an 8-bit surrogate before the brgemm execution (see
-    // init_brgemm_matmul_conf()). The checks below treat them as u8 / s8
-    // weights decompression.
+    // init_brgemm_matmul_conf()). Floating sources use weights decompression;
+    // pre-quantized s8/u8 sources use the existing grouped INT8 x u8 flow.
     const auto user_wei_dt = weights_md_.data_type;
     const bool is_wei_unpack
-            = (one_of(user_wei_dt, u2, u3) && one_of(src_dt, bf16, f16, f32))
+            = (one_of(user_wei_dt, u2, u3)
+                      && one_of(src_dt, bf16, f16, f32, s8, u8))
             || (user_wei_dt == f4_e2m1 && one_of(src_dt, bf16, f16));
     const auto wei_dt = !is_wei_unpack ? user_wei_dt
             : user_wei_dt == f4_e2m1   ? data_type_t(s8)
