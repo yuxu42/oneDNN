@@ -807,6 +807,16 @@ struct brgemm_matmul_base_t::brg_matmul_exec_ctx_t {
             // descriptor or read a byte beyond its bit stream.
             std::fill_n(unpacked + bgmmc.wei_unpack_nelems, 64, char(0));
             data_B_ptr_ = unpacked;
+            if (bgmmc.wei_zp_unpack_nelems > 0) {
+                auto *zp_unpacked = reinterpret_cast<uint8_t *>(
+                        unpacked + bgmmc.wei_unpack_nelems + 64);
+                unpack_sub_byte_weights(bgmmc.wei_zp_unpack_src_dt,
+                        reinterpret_cast<const uint8_t *>(wei_zp_ptr_),
+                        zp_unpacked, bgmmc.wei_zp_unpack_nelems);
+                std::fill_n(zp_unpacked + bgmmc.wei_zp_unpack_nelems, 64,
+                        uint8_t(0));
+                wei_zp_ptr_ = zp_unpacked;
+            }
         }
         if (bgmmc.wei_unpack_scales_nelems > 0) {
             auto *scales_f32

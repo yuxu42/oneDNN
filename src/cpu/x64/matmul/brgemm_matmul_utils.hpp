@@ -337,6 +337,10 @@ struct brgemm_matmul_conf_t {
     bool is_wei_zp_per_n = false;
     bool is_wei_zp_common = false;
     data_type_t wei_zp_dt = data_type::undef;
+    // [FORK] Copy-B reads byte-addressable zero points; packed u2/u3 ZPs
+    // are expanded after the weights in the private decompression buffer.
+    data_type_t wei_zp_unpack_src_dt = data_type::undef;
+    dim_t wei_zp_unpack_nelems = 0;
 
     // Batched (3D/4D) per-batch scales/ZP plane stride (in elements).
     // Populated when the scales/ZP mask carries batch bits.
