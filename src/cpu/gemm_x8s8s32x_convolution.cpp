@@ -291,11 +291,15 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
     std::vector<int64_t> centered_sum;
     std::vector<float> legacy_comp;
     std::vector<int64_t> border_comp;
-    std::vector<int32_t> legacy_offset(jcp.oc);
-    std::vector<float> source_comp_fraction(jcp.oc);
+    std::vector<int32_t> legacy_offset;
+    std::vector<float> source_comp_fraction;
     if (legacy) {
         legacy_col.resize(jcp.ks * jcp.ic * jcp.oh_block * jcp.ow_block);
         legacy_comp.resize(jcp.oc * jcp.oh_block * jcp.ow_block);
+    }
+    if (with_input_zp) {
+        legacy_offset.resize(jcp.oc);
+        source_comp_fraction.resize(jcp.oc);
     }
 
     const auto &post_ops = attr.post_ops_;
