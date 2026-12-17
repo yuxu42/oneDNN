@@ -252,6 +252,22 @@ struct brgemm_matmul_conf_t {
     bool is_f4_via_convert = false;
     int wei_packed_elems_per_byte = 0;
     bool is_f4_fused_decompress = false;
+    // [FORK] Sub-byte weights that have no native copy-B decoding (u2, u3 and
+    // f4_e2m1 with an xf16 source) are expanded to an 8-bit surrogate (u8, or
+    // s8 holding 2 * value for f4_e2m1) in a scratchpad buffer right before
+    // the brgemm execution, and from there on go through the existing
+    // u8/s8 weights decompression flow. `wei_dt` / `orig_wei_dt` of this
+    // conf hold the surrogate data type, `wei_unpack_src_dt` the user one.
+    data_type_t wei_unpack_src_dt = data_type::undef;
+    // Number of weights elements to unpack (dense plain layout only).
+    dim_t wei_unpack_nelems = 0;
+    // Weights scales that the copy-B kernels cannot read natively (e8m0 of the
+    // f4_e2m1 surrogate, bf16 / f16 / e8m0 of the fp8 weights) are converted to
+    // f32 in a scratchpad buffer: number of scales, user data type and factor
+    // (0.5 for the f4_e2m1 surrogate holding 2 * value, 1 otherwise).
+    dim_t wei_unpack_scales_nelems = 0;
+    data_type_t wei_scales_cvt_src_dt = data_type::undef;
+    float wei_scales_cvt_factor = 1.f;
     bool with_int8_grouped_quantization = false;
     // Mirrors brgemm_desc_t::int8_b_as_unsigned / int8_b_shift.
     bool int8_b_as_unsigned = false;

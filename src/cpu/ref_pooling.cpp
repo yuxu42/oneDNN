@@ -192,7 +192,7 @@ status_t ref_pooling_fwd_t::execute_forward(const exec_ctx_t &ctx) const {
         args.ctx = &ctx;
         args.l_offset = data_l_off;
         args.dst_md = pd()->dst_md();
-        ref_post_ops->execute(res, args);
+        ref_post_ops->execute(res, args, oc);
 
         io::store_float_value(dst_d.data_type(), res, dst, data_p_off);
     });

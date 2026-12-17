@@ -53,7 +53,7 @@ struct ref_pooling_fwd_t : public primitive_t {
             VDISPATCH_POOLING(is_fwd(), VERBOSE_BAD_PROPKIND);
             VDISPATCH_POOLING(attr()->has_default_values(sm::post_ops),
                     VERBOSE_UNSUPPORTED_ATTR);
-            VDISPATCH_POOLING(ref_post_ops_t::post_ops_ok(attr()->post_ops_),
+            VDISPATCH_POOLING(is_supported_post_ops(),
                     VERBOSE_UNSUPPORTED_POSTOP);
             VDISPATCH_POOLING(
                     attr_.set_default_formats(dst_md(0)) == status::success,
@@ -64,6 +64,27 @@ struct ref_pooling_fwd_t : public primitive_t {
                 init_default_ws();
 
             return status::success;
+        }
+
+        bool is_supported_post_ops() const {
+            const auto &p = attr()->post_ops_;
+
+            // Keep modern reference post-ops on the upstream path. The fork's
+            // legacy quantization post-op has narrower pooling constraints.
+            if (ref_post_ops_t::post_ops_ok(p)) return true;
+
+            bool all_post_ops_supported = true;
+            for (int i = 0; i < p.len(); i++)
+                all_post_ops_supported = all_post_ops_supported
+                        && p.entry_[i].is_quantization();
+
+            return all_post_ops_supported
+                    && IMPLICATION(p.len() > 0,
+                            utils::one_of(desc()->alg_kind,
+                                    alg_kind::pooling_avg_include_padding,
+                                    alg_kind::pooling_avg_exclude_padding)
+                                    && src_md()->data_type
+                                            != data_type::bf16);
         }
     };
 

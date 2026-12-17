@@ -52,9 +52,6 @@ struct gemm_x8s8s32x_convolution_fwd_t : public primitive_t {
             const auto dst_type = dst_md(0)->data_type;
 
             VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
-            VDISPATCH_CONV(
                     platform::has_optimized_gemm(), VERBOSE_UNSUPPORTED_ISA);
             VDISPATCH_CONV(is_fwd(), VERBOSE_BAD_PROPKIND);
             VDISPATCH_CONV(set_default_alg_kind(alg_kind::convolution_direct),
@@ -149,9 +146,6 @@ struct gemm_x8s8s32x_convolution_bwd_data_t : public primitive_t {
         status_t init(const engine_t *engine) {
             using namespace data_type;
 
-            VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
             VDISPATCH_CONV(desc()->prop_kind == prop_kind::backward_data,
                     VERBOSE_BAD_PROPKIND);
             VDISPATCH_CONV(utils::one_of(diff_dst_md()->data_type, s8, u8),

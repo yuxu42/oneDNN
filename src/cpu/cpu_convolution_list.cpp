@@ -52,7 +52,9 @@
 #include "cpu/x64/jit_brgemm_conv_bwd_w.hpp"
 
 #include "cpu/x64/jit_uni_dw_convolution.hpp"
+#include "cpu/x64/jit_uni_fork_dw_convolution.hpp"
 #include "cpu/x64/jit_uni_ncsp_convolution.hpp"
+#include "cpu/x64/jit_uni_planar_convolution.hpp"
 #include "cpu/x64/jit_uni_x8s8s32x_1x1_convolution.hpp"
 #include "cpu/x64/jit_uni_x8s8s32x_convolution.hpp"
 using namespace dnnl::impl::cpu::x64;
@@ -101,12 +103,16 @@ const std::map<pk_dt_impl_key_t, std::vector<impl_list_item_t>> &impl_list_map()
             CPU_INSTANCE_X64(ip_convolution_fwd_t)
             CPU_INSTANCE_AMX(brgemm_1x1_convolution_fwd_t<avx512_core_amx>)
             CPU_INSTANCE_AMX(brgemm_convolution_fwd_t<avx512_core_amx>)
+            CPU_INSTANCE_AVX512(jit_avx512_common_planar_convolution_fwd_t)
             CPU_INSTANCE_AVX512(brgemm_1x1_convolution_fwd_t<avx512_core>)
             CPU_INSTANCE_AVX512(brgemm_convolution_fwd_t<avx512_core>)
             CPU_INSTANCE_AVX512(jit_uni_dw_convolution_fwd_t<avx512_core>)
+            CPU_INSTANCE_AVX512(jit_uni_fork_dw_convolution_fwd_t<avx512_core, f32>)
             CPU_INSTANCE_AVX512(jit_avx512_common_1x1_convolution_fwd_t)
             CPU_INSTANCE_AVX512(jit_avx512_common_convolution_fwd_t)
+            CPU_INSTANCE_AVX2(jit_avx2_planar_convolution_fwd_t)
             CPU_INSTANCE_AVX2(jit_uni_dw_convolution_fwd_t<avx2>)
+            CPU_INSTANCE_AVX2(jit_uni_fork_dw_convolution_fwd_t<avx2, f32>)
             CPU_INSTANCE_AVX2(brgemm_1x1_convolution_fwd_t<avx2>)
             CPU_INSTANCE_AVX2(brgemm_convolution_fwd_t<avx2>)
             CPU_INSTANCE_AVX2(jit_avx2_1x1_convolution_fwd_t)
@@ -161,6 +167,8 @@ const std::map<pk_dt_impl_key_t, std::vector<impl_list_item_t>> &impl_list_map()
             CPU_INSTANCE_AVX512(brgemm_1x1_convolution_fwd_t<avx512_core_bf16>)
             CPU_INSTANCE_AVX512(brgemm_convolution_fwd_t<avx512_core_bf16>)
             CPU_INSTANCE_AVX512(jit_uni_dw_convolution_fwd_t<avx512_core>)
+            CPU_INSTANCE_AVX512(jit_uni_fork_dw_convolution_fwd_t<avx512_core, bf16, f32>)
+            CPU_INSTANCE_AVX512(jit_uni_fork_dw_convolution_fwd_t<avx512_core, bf16, bf16>)
             CPU_INSTANCE_AVX512(jit_avx512_core_bf16_1x1_convolution_fwd_t)
             CPU_INSTANCE_AVX512(jit_avx512_core_bf16_convolution_fwd_t)
             CPU_INSTANCE_X64(jit_uni_ncsp_convolution_fwd_t)
@@ -372,6 +380,7 @@ const std::map<pk_dt_impl_key_t, std::vector<impl_list_item_t>> &impl_list_map()
             CPU_INSTANCE_AVX2(brgemm_convolution_fwd_t<avx2_vnni>)
             CPU_INSTANCE_AVX2(jit_uni_x8s8s32x_1x1_convolution_fwd_t<avx2>)
             CPU_INSTANCE_AVX2(jit_uni_x8s8s32x_convolution_fwd_t<avx2>)
+            CPU_INSTANCE_SSE41(jit_uni_x8s8s32x_convolution_fwd_t<sse41>)
             CPU_INSTANCE_AARCH64(brdgmm_dw_convolution_fwd_t<sve_256>)
             CPU_INSTANCE_AARCH64(brgemm_1x1_convolution_fwd_t<sve_256>)
             CPU_INSTANCE_AARCH64(brgemm_convolution_fwd_t<sve_256>)

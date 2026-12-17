@@ -43,6 +43,8 @@ struct conv_gemm_conf_t {
     bool with_bias;
     bool with_eltwise;
     bool with_binary;
+    bool with_depthwise;
+    bool with_quantization;
     bool with_sum;
     post_ops_t post_ops;
     bool is_nspc;

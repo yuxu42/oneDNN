@@ -54,6 +54,15 @@ struct simple_reorder_t : public primitive_t {
             // The data movement is a plain->dense copy; the compensation is
             // reduced per output channel (the masked logical dims).
             plain_to_dense_comp,
+            // OpenVINO fork. Plain -> blocked copy of sub-byte (s4, u4,
+            // f4_e2m1, u2, u3) and binary (bin, bit packed) tensors for
+            // weights layouts used by FC weights decompression (e.g.
+            // OI8i8o2i, OI16i64o4i, aBC16c32b4c, OIhw8o32i). Same data type
+            // on both sides, whole storage units per inner block.
+            subbyte_plain_to_blocked,
+            // OpenVINO fork. f32 (nchw/nhwc) -> bin (nhwc): channels are
+            // binarized (x > 0) and packed 8 per byte (binary networks).
+            binarize_to_nhwc,
         };
 
         kernel_kind_t kernel_kind_ = kernel_kind_t::unknown;
@@ -78,6 +87,14 @@ struct simple_reorder_t : public primitive_t {
                 const memory_desc_wrapper &input_d,
                 const memory_desc_wrapper &output_d,
                 const primitive_attr_t *attr);
+        status_t is_subbyte_plain_to_blocked(const engine_t *engine,
+                const memory_desc_wrapper &input_d,
+                const memory_desc_wrapper &output_d,
+                const primitive_attr_t *attr);
+        status_t is_binarize_to_nhwc(const engine_t *engine,
+                const memory_desc_wrapper &input_d,
+                const memory_desc_wrapper &output_d,
+                const primitive_attr_t *attr);
     };
 
     simple_reorder_t(const pd_t *apd) : primitive_t(apd) {}
@@ -89,6 +106,8 @@ private:
     status_t execute_plain_to_blocked(const exec_ctx_t &ctx) const;
     status_t execute_blocked_to_blocked(const exec_ctx_t &ctx) const;
     status_t execute_plain_to_dense_comp(const exec_ctx_t &ctx) const;
+    status_t execute_subbyte_plain_to_blocked(const exec_ctx_t &ctx) const;
+    status_t execute_binarize_to_nhwc(const exec_ctx_t &ctx) const;
 
     const pd_t *pd() const { return (const pd_t *)primitive_t::pd().get(); }
 };

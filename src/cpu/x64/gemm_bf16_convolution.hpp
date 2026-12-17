@@ -44,9 +44,6 @@ struct gemm_bf16_convolution_fwd_t : public primitive_t {
         status_t init(const engine_t *engine) {
             using namespace dnnl::impl::data_type;
 
-            VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
             VDISPATCH_CONV(is_fwd(), VERBOSE_BAD_PROPKIND);
             const data_type_t dst_dt = invariant_dst_md()->data_type;
             VDISPATCH_CONV(utils::one_of(dst_dt, f32, bf16)
@@ -176,16 +173,22 @@ private:
         Xbyak::Reg64 reg_len = r8;
         Xbyak::Reg64 reg_tmp = rcx; // intentional for shifting purposes
         Xbyak::Reg64 reg_rem_mask = r9;
-        Xbyak::Opmask kreg_rem_mask = k1;
+        // Depthwise PReLU uses k1 internally; keep the tail mask separate.
+        Xbyak::Opmask kreg_rem_mask = k3;
         Xbyak::Reg64 reg_oc_iter = r11;
         Xbyak::Reg64 reg_len_iter = r12;
         Xbyak::Reg64 reg_dst_str = r13;
         Xbyak::Reg64 reg_acc_str = r14;
+        Xbyak::Reg64 reg_oc_offset = r10;
+        Xbyak::Reg64 reg_d_weights = r9;
+        Xbyak::Reg64 reg_d_bias = r15;
 
         Xbyak::Reg64 reserved_eltwise_gpr = r10;
         Xbyak::Opmask reserved_eltwise_maskr = k2;
 
         Xbyak::Zmm vreg_sum_scale, vreg_bias;
+        int vreg_d_weights_idx_ = -1;
+        int vreg_d_bias_idx_ = -1;
 
         Xbyak::Zmm bf16_emu_reserv_1 = Xbyak::Zmm(27);
         Xbyak::Zmm bf16_emu_reserv_2 = Xbyak::Zmm(28);
@@ -250,9 +253,6 @@ struct gemm_bf16_convolution_bwd_data_t : public primitive_t {
         status_t init(const engine_t *engine) {
             using namespace dnnl::impl::data_type;
 
-            VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
             VDISPATCH_CONV(desc()->prop_kind == prop_kind::backward_data,
                     VERBOSE_BAD_PROPKIND);
             const data_type_t diff_src_dt = invariant_src_md()->data_type;
@@ -313,9 +313,6 @@ struct gemm_bf16_convolution_bwd_weights_t : public primitive_t {
         status_t init(const engine_t *engine) {
             using namespace dnnl::impl::data_type;
 
-            VDISPATCH_CONV(
-                    DNNL_CPU_THREADING_RUNTIME != DNNL_RUNTIME_THREADPOOL,
-                    VERBOSE_UNSUPPORTED_THREADPOOL_RUNTIME);
             VDISPATCH_CONV(desc()->prop_kind == prop_kind::backward_weights,
                     VERBOSE_BAD_PROPKIND);
             const data_type_t diff_wei_dt = invariant_wei_md()->data_type;

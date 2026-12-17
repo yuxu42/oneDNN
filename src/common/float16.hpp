@@ -23,7 +23,9 @@
 #include <type_traits>
 
 #include "bit_cast.hpp"
+#include "cpu/platform.hpp"
 #include "oneapi/dnnl/dnnl.h"
+#include "cpu/platform.hpp"
 
 namespace dnnl {
 namespace impl {

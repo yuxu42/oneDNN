@@ -43,6 +43,10 @@ void for_each_post_op_with_rhs_arg_idx(const post_ops_t &post_ops, F &&f) {
 
         if (post_op.is_like_binary())
             rhs_arg_idx += post_op.is_binary_with_ternary_op() ? 2 : 1;
+        // OpenVINO legacy post-ops pass one raw data pointer each, see
+        // prepare_binary_args().
+        else if (post_op.is_depthwise() || post_op.is_quantization())
+            ++rhs_arg_idx;
         ++idx;
     }
 }

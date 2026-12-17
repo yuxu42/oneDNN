@@ -62,8 +62,12 @@ set(PROJECT_VERSION "3.16.0")
 
 project(${PROJECT_NAME} VERSION "${PROJECT_VERSION}" LANGUAGES C CXX)
 
+if(NOT BUILD_SHARED_LIBS)
+    add_compile_definitions(${onednn_renamed_definitions})
+endif()
+
 if (NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
-    message(FATAL_ERROR "oneDNN supports 64 bit platforms only")
+    message(WARNING "oneDNN officially supports 64 bit platforms only")
 endif()
 
 # Set the target architecture.

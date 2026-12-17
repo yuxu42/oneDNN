@@ -131,7 +131,7 @@ struct rhs_arg_static_params_t {
             bool preserve_vmm_helper, int abi_param_offset,
             dim_t dst_orig_offset, const memory_desc_wrapper &dst_d,
             int tail_size, const Xbyak::Opmask &tail_opmask,
-            bool use_exact_tail_scalar_bcast);
+            bool use_exact_tail_scalar_bcast, int rhs_prelu_helper_vmm_idx = 0);
     rhs_arg_static_params_t(int rhs_dt_helper_vmm_idx,
             const Xbyak::Reg64 &rhs_addr_reg,
             const Xbyak::Reg64 &rhs_helper_reg,
@@ -139,8 +139,8 @@ struct rhs_arg_static_params_t {
             bool preserve_vmm_helper, int abi_param_offset,
             dim_t dst_orig_offset, const memory_desc_wrapper &dst_d,
             int tail_size, const Xbyak::Opmask &tail_opmask,
-            const Xbyak::Reg64 &reg_tail_size,
-            bool use_exact_tail_scalar_bcast);
+            const Xbyak::Reg64 &reg_tail_size, bool use_exact_tail_scalar_bcast,
+            int rhs_prelu_helper_vmm_idx = 0);
 
     bool is_opmask_set() const noexcept { return is_opmask_set_; }
 
@@ -158,6 +158,9 @@ struct rhs_arg_static_params_t {
     bool use_exact_tail_scalar_bcast;
     Xbyak::Reg64 reg_tail_size;
     bool is_tail;
+    // OpenVINO fork: helper vmm of `alg_kind::binary_prelu` (the vector that
+    // is zeroed to build the "negative lanes" mask). Its content is preserved.
+    mutable int rhs_prelu_helper_vmm_idx = 0;
 
 private:
     rhs_arg_static_params_t(int rhs_dt_helper_vmm_idx,
@@ -622,6 +625,15 @@ private:
             const dim_t *strides, const Xbyak::Reg64 &tmp_reg) const;
     void calculate_mb_oc_cspn_partial(const dim_t *strides, const dim_t offset,
             const Xbyak::Reg64 &tmp_reg, dim_t elem_size_bytes) const;
+
+    template <typename T>
+    typename std::enable_if<std::is_same<T, Xbyak::Zmm>::value
+            || std::is_same<T, Xbyak::Address>::value>::type
+    execute_prelu_binary(const Vmm &dst, const Vmm &lhs, const T &rhs) const;
+    template <typename T>
+    typename std::enable_if<!(std::is_same<T, Xbyak::Zmm>::value
+            || std::is_same<T, Xbyak::Address>::value)>::type
+    execute_prelu_binary(const Vmm &dst, const Vmm &lhs, const T &rhs) const;
 
     template <typename T>
     void execute_cmp_binary(const Vmm &dst, const Vmm &lhs, const T &rhs,

@@ -72,12 +72,14 @@ status_t simple_reorder_t::pd_t::init(const engine_t *engine,
             VERBOSE_UNSUPPORTED_DT);
 
     // Sub-byte data types require dedicated bit-level handling which is a
-    // prerogative of `ref_reorder` only. Reject them before any kernel is
-    // selected so no specialization has to worry about them.
-    VDISPATCH_REORDER(types::data_type_bits(input_d.data_type()) >= 8,
-            VERBOSE_UNSUPPORTED_DT);
-    VDISPATCH_REORDER(types::data_type_bits(output_d.data_type()) >= 8,
-            VERBOSE_UNSUPPORTED_DT);
+    // prerogative of `ref_reorder` only. The only exceptions are the OpenVINO
+    // fork kernels below (`subbyte_plain_to_blocked`, `binarize_to_nhwc`),
+    // which are tried first and only for such data types. Every other kernel
+    // kind never sees a sub-byte (or `bin`: one bit per element, bit packed)
+    // data type, so no specialization has to worry about them.
+    const bool bit_dt = types::data_type_bits(input_d.data_type()) < 8
+            || types::data_type_bits(output_d.data_type()) < 8
+            || utils::one_of(bin, input_d.data_type(), output_d.data_type());
 
     VDISPATCH_REORDER(
             input_d.is_blocking_desc() && !input_d.is_additional_buffer(),
@@ -96,7 +98,25 @@ status_t simple_reorder_t::pd_t::init(const engine_t *engine,
     // The first match wins; sub-calls dispatch on `kernel_kind_` at execute
     // time. If nothing matches, the problem is not supported.
     kernel_kind_ = kernel_kind_t::unknown;
-    if (is_direct_copy(engine, input_d, output_d, attr()) == status::success)
+    if (bit_dt) {
+        // bin -> bin of the same layout is a plain byte copy of the (over
+        // allocated: one byte per element) buffer, as in the fork.
+        if (utils::everyone_is(
+                    bin, input_d.data_type(), output_d.data_type())
+                && is_direct_copy(engine, input_d, output_d, attr())
+                        == status::success)
+            kernel_kind_ = kernel_kind_t::direct_copy;
+        else if (is_subbyte_plain_to_blocked(
+                         engine, input_d, output_d, attr())
+                == status::success)
+            kernel_kind_ = kernel_kind_t::subbyte_plain_to_blocked;
+        else if (is_binarize_to_nhwc(engine, input_d, output_d, attr())
+                == status::success)
+            kernel_kind_ = kernel_kind_t::binarize_to_nhwc;
+        VDISPATCH_REORDER(kernel_kind_ != kernel_kind_t::unknown,
+                VERBOSE_UNSUPPORTED_DT);
+    } else if (is_direct_copy(engine, input_d, output_d, attr())
+            == status::success)
         kernel_kind_ = kernel_kind_t::direct_copy;
     else if (is_plain_to_blocked(engine, input_d, output_d, attr())
             == status::success)
@@ -402,6 +422,255 @@ status_t simple_reorder_t::pd_t::is_plain_to_dense_comp(const engine_t *engine,
     return status::success;
 }
 
+// ---------------------------------------------------------------------------
+// OpenVINO fork kernels: sub-byte / binary reorders.
+// ---------------------------------------------------------------------------
+namespace {
+
+// Raw (bit pattern) access to the `idx`-th element of a densely packed array of
+// `bits`-wide elements (bits = 1 for `bin`, 2 for u2, 3 for u3, 4 for s4/u4/f4).
+// The packing is LSB first, i.e. the one `nibble{2,4,8}_t` use.
+inline uint8_t bits_get(const uint8_t *p, dim_t idx, int bits) {
+    const dim_t bit_pos = idx * bits;
+    const dim_t byte = bit_pos >> 3;
+    const int shift = static_cast<int>(bit_pos & 7);
+    unsigned v = p[byte];
+    // only u3 can straddle a byte boundary
+    if (shift + bits > 8) v |= static_cast<unsigned>(p[byte + 1]) << 8;
+    return static_cast<uint8_t>((v >> shift) & ((1u << bits) - 1u));
+}
+
+inline void bits_set(uint8_t *p, dim_t idx, int bits, uint8_t val) {
+    const dim_t bit_pos = idx * bits;
+    const dim_t byte = bit_pos >> 3;
+    const int shift = static_cast<int>(bit_pos & 7);
+    const unsigned mask = (1u << bits) - 1u;
+    const unsigned v = (static_cast<unsigned>(val) & mask) << shift;
+    p[byte] = static_cast<uint8_t>((p[byte] & ~(mask << shift)) | v);
+    if (shift + bits > 8) {
+        const unsigned v_hi = v >> 8, m_hi = (mask << shift) >> 8;
+        p[byte + 1] = static_cast<uint8_t>((p[byte + 1] & ~m_hi) | v_hi);
+    }
+}
+
+int subbyte_bits(data_type_t dt) {
+    return dt == data_type::bin ? 1 : types::data_type_bits(dt);
+}
+
+} // namespace
+
+status_t simple_reorder_t::pd_t::is_subbyte_plain_to_blocked(
+        const engine_t *engine, const memory_desc_wrapper &input_d,
+        const memory_desc_wrapper &output_d, const primitive_attr_t *attr) {
+    using namespace data_type;
+
+    VDISPATCH_REORDER(!input_d.has_runtime_dims_or_strides(),
+            VERBOSE_RUNTIMEDIM_UNSUPPORTED);
+    VDISPATCH_REORDER(attr->has_default_values(), VERBOSE_UNSUPPORTED_ATTR);
+
+    // Same data type on both sides: the reorder is a bit pattern copy.
+    VDISPATCH_REORDER(input_d.data_type() == output_d.data_type(),
+            VERBOSE_INCONSISTENT_DT, "src", "dst");
+    VDISPATCH_REORDER(utils::one_of(input_d.data_type(), s4, u4, f4_e2m1, u2,
+                              u3, bin),
+            VERBOSE_UNSUPPORTED_DT);
+
+    VDISPATCH_REORDER(input_d.is_blocking_desc() && input_d.is_plain()
+                    && !input_d.is_additional_buffer(),
+            VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "src");
+    VDISPATCH_REORDER(output_d.is_blocking_desc() && !output_d.is_plain()
+                    && !output_d.is_additional_buffer(),
+            VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "dst");
+    VDISPATCH_REORDER(input_d.offset0() == 0 && output_d.offset0() == 0,
+            VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "dst");
+    VDISPATCH_REORDER(
+            input_d.ndims() == output_d.ndims(), VERBOSE_INCONSISTENT_NDIMS,
+            "src", "dst");
+    VDISPATCH_REORDER(output_d.ndims() <= 6, VERBOSE_BAD_NDIMS, "dst",
+            output_d.ndims());
+
+    // Up to three distinct blocked logical dims (e.g. `aBC16c32b4c` blocks b
+    // and c) and a block holding a whole number of storage units (u3 stores 8
+    // elements in 3 bytes), so that every block can be written independently.
+    const auto &blk = output_d.blocking_desc();
+    VDISPATCH_REORDER(blk.inner_nblks <= 6, VERBOSE_UNSUPPORTED_TENSOR_LAYOUT,
+            "dst");
+    dim_t blk_elems = 1;
+    int nbd = 0;
+    dim_t bdims[DNNL_MAX_NDIMS] = {0};
+    for (int i = 0; i < blk.inner_nblks; ++i) {
+        blk_elems *= blk.inner_blks[i];
+        bool known = false;
+        for (int k = 0; k < nbd; ++k)
+            known = known || bdims[k] == blk.inner_idxs[i];
+        if (!known) bdims[nbd++] = blk.inner_idxs[i];
+    }
+    VDISPATCH_REORDER(nbd <= 3, VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "dst");
+    VDISPATCH_REORDER(
+            blk_elems % 8 == 0, VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "dst");
+
+    return status::success;
+}
+
+status_t simple_reorder_t::pd_t::is_binarize_to_nhwc(const engine_t *engine,
+        const memory_desc_wrapper &input_d, const memory_desc_wrapper &output_d,
+        const primitive_attr_t *attr) {
+    using namespace data_type;
+
+    VDISPATCH_REORDER(!input_d.has_runtime_dims_or_strides(),
+            VERBOSE_RUNTIMEDIM_UNSUPPORTED);
+    VDISPATCH_REORDER(attr->has_default_values(), VERBOSE_UNSUPPORTED_ATTR);
+    VDISPATCH_REORDER(input_d.data_type() == f32 && output_d.data_type() == bin,
+            VERBOSE_UNSUPPORTED_DT);
+    VDISPATCH_REORDER(input_d.ndims() == 4 && output_d.ndims() == 4,
+            VERBOSE_BAD_NDIMS, "src", input_d.ndims());
+    VDISPATCH_REORDER(input_d.is_blocking_desc() && input_d.is_plain()
+                    && !input_d.is_additional_buffer()
+                    && input_d.offset0() == 0,
+            VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "src");
+    VDISPATCH_REORDER(output_d.is_blocking_desc() && output_d.is_dense()
+                    && output_d.matches_tag(format_tag::nhwc)
+                    && !output_d.is_additional_buffer()
+                    && output_d.offset0() == 0,
+            VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "dst");
+    // A byte holds 8 channels of a single pixel.
+    VDISPATCH_REORDER(
+            input_d.dims()[1] % 8 == 0, VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "src");
+
+    return status::success;
+}
+
+status_t simple_reorder_t::execute_subbyte_plain_to_blocked(
+        const exec_ctx_t &ctx) const {
+    auto input = CTX_IN_MEM(const uint8_t *, DNNL_ARG_FROM);
+    auto output = CTX_OUT_MEM(uint8_t *, DNNL_ARG_TO);
+    const auto input_d = ctx.memory_mdw(DNNL_ARG_FROM, pd()->src_md());
+    const auto output_d = ctx.memory_mdw(DNNL_ARG_TO, pd()->dst_md());
+
+    const int bits = subbyte_bits(output_d.data_type());
+    const int ndims = output_d.ndims();
+    const auto &oblk = output_d.blocking_desc();
+    const dim_t *dims = output_d.dims();
+    const dim_t *pdims = output_d.padded_dims();
+    const dim_t *istr = input_d.blocking_desc().strides;
+    const dim_t *ostr = oblk.strides;
+    const int nblks = oblk.inner_nblks;
+
+    // Distinct blocked dims and their total block size.
+    int nbd = 0;
+    dim_t bd[3] = {0, 0, 0};
+    dim_t blk_total[DNNL_MAX_NDIMS];
+    for (int d = 0; d < DNNL_MAX_NDIMS; ++d)
+        blk_total[d] = 1;
+    dim_t blk_elems = 1;
+    for (int i = 0; i < nblks; ++i) {
+        const dim_t d = oblk.inner_idxs[i];
+        blk_total[d] *= oblk.inner_blks[i];
+        blk_elems *= oblk.inner_blks[i];
+        bool known = false;
+        for (int k = 0; k < nbd; ++k)
+            known = known || bd[k] == d;
+        if (!known) bd[nbd++] = d;
+    }
+
+    // Outer iteration space: one item per block of the blocked layout.
+    dim_t outer_dims[DNNL_MAX_NDIMS] = {0};
+    dim_t outer_work = 1;
+    for (int d = 0; d < ndims; ++d) {
+        outer_dims[d] = pdims[d] / blk_total[d];
+        outer_work *= outer_dims[d];
+    }
+    if (outer_work == 0 || blk_elems == 0) return status::success;
+
+    // Position of every element of a block: the offset in the plain source
+    // relative to the block origin, and the position along each blocked dim
+    // (to detect the padded tail). The elements of a block are consecutive in
+    // the destination, in the order of the table.
+    std::vector<dim_t> tbl_src_off((size_t)blk_elems);
+    std::vector<dim_t> tbl_pos((size_t)blk_elems * 3);
+    for (dim_t e = 0; e < blk_elems; ++e) {
+        dim_t rem = e;
+        dim_t pos[DNNL_MAX_NDIMS] = {0}, mult[DNNL_MAX_NDIMS];
+        for (int d = 0; d < DNNL_MAX_NDIMS; ++d)
+            mult[d] = 1;
+        for (int i = nblks - 1; i >= 0; --i) {
+            const dim_t d = oblk.inner_idxs[i], b = oblk.inner_blks[i];
+            pos[d] += (rem % b) * mult[d];
+            mult[d] *= b;
+            rem /= b;
+        }
+        dim_t off = 0;
+        for (int d = 0; d < ndims; ++d)
+            off += pos[d] * istr[d];
+        tbl_src_off[(size_t)e] = off;
+        for (int k = 0; k < nbd; ++k)
+            tbl_pos[(size_t)e * 3 + k] = pos[bd[k]];
+    }
+    const dim_t *p_src_off = tbl_src_off.data();
+    const dim_t *p_pos = tbl_pos.data();
+
+    parallel(0, [&](const int ithr, const int nthr) {
+        dim_t start {0}, end {0};
+        balance211(outer_work, nthr, ithr, start, end);
+        for (dim_t w = start; w < end; ++w) {
+            dim_t idx[DNNL_MAX_NDIMS] = {0};
+            dim_t rem = w;
+            for (int d = ndims - 1; d >= 0; --d) {
+                idx[d] = rem % outer_dims[d];
+                rem /= outer_dims[d];
+            }
+            dim_t src_base = 0, dst_base = 0;
+            for (int d = 0; d < ndims; ++d) {
+                src_base += idx[d] * blk_total[d] * istr[d];
+                dst_base += idx[d] * ostr[d];
+            }
+            // Number of valid (non padded) positions along every blocked dim.
+            dim_t valid[3] = {0, 0, 0};
+            for (int k = 0; k < nbd; ++k)
+                valid[k] = dims[bd[k]] - idx[bd[k]] * blk_total[bd[k]];
+
+            for (dim_t e = 0; e < blk_elems; ++e) {
+                bool in_range = true;
+                for (int k = 0; k < nbd; ++k)
+                    in_range = in_range && p_pos[(size_t)e * 3 + k] < valid[k];
+                const uint8_t v = in_range
+                        ? bits_get(input, src_base + p_src_off[e], bits)
+                        : 0;
+                bits_set(output, dst_base + e, bits, v);
+            }
+        }
+    });
+
+    return status::success;
+}
+
+status_t simple_reorder_t::execute_binarize_to_nhwc(
+        const exec_ctx_t &ctx) const {
+    auto input = CTX_IN_MEM(const float *, DNNL_ARG_FROM);
+    auto output = CTX_OUT_MEM(uint8_t *, DNNL_ARG_TO);
+    const auto input_d = ctx.memory_mdw(DNNL_ARG_FROM, pd()->src_md());
+
+    const dim_t N = input_d.dims()[0], C = input_d.dims()[1];
+    const dim_t H = input_d.dims()[2], W = input_d.dims()[3];
+    const dim_t *istr = input_d.blocking_desc().strides;
+    const dim_t CB = C / 8;
+
+    parallel_nd(N, H, W, [&](dim_t n, dim_t h, dim_t w) {
+        const float *i = input + n * istr[0] + h * istr[2] + w * istr[3];
+        // `bin` elements are bits: the pixel starts at bit `pix * C`.
+        uint8_t *o = output + ((n * H + h) * W + w) * C / 8;
+        for (dim_t cb = 0; cb < CB; ++cb) {
+            uint8_t bin_val = 0;
+            for (int s = 0; s < 8; ++s)
+                bin_val = static_cast<uint8_t>(bin_val
+                        | ((i[(cb * 8 + s) * istr[1]] > 0.f ? 1u : 0u) << s));
+            o[cb] = bin_val;
+        }
+    });
+
+    return status::success;
+}
+
 status_t simple_reorder_t::execute(const exec_ctx_t &ctx) const {
     switch (pd()->kernel_kind_) {
         case pd_t::kernel_kind_t::direct_copy: return execute_direct_copy(ctx);
@@ -411,6 +680,10 @@ status_t simple_reorder_t::execute(const exec_ctx_t &ctx) const {
             return execute_blocked_to_blocked(ctx);
         case pd_t::kernel_kind_t::plain_to_dense_comp:
             return execute_plain_to_dense_comp(ctx);
+        case pd_t::kernel_kind_t::subbyte_plain_to_blocked:
+            return execute_subbyte_plain_to_blocked(ctx);
+        case pd_t::kernel_kind_t::binarize_to_nhwc:
+            return execute_binarize_to_nhwc(ctx);
         case pd_t::kernel_kind_t::unknown: break;
     }
     assert(!"unknown kernel kind");

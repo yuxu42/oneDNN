@@ -155,7 +155,8 @@ status_t gemm_convolution_fwd_t::execute_forward_thr_nspc(const exec_ctx_t &ctx,
                     &LDC);
             if (st != status::success) return st;
 
-            if (jcp.with_bias || jcp.with_eltwise || jcp.with_binary) {
+            if (jcp.with_bias || jcp.with_eltwise || jcp.with_binary
+                    || jcp.with_depthwise || jcp.with_quantization) {
                 parallel(0, [&](int ithr, int nthr) {
                     dim_t start, end;
                     balance211(N * jcp.oc, nthr, ithr, start, end);
@@ -181,7 +182,9 @@ status_t gemm_convolution_fwd_t::execute_forward_thr_nspc(const exec_ctx_t &ctx,
                             }
                         }
 
-                        if (jcp.with_eltwise || jcp.with_binary) {
+                        if (jcp.with_eltwise || jcp.with_binary
+                                || jcp.with_depthwise
+                                || jcp.with_quantization) {
                             bool fast_relu_done = false;
                             if (jcp.with_eltwise && jcp.post_ops.len() == 1) {
                                 // fast branch for ReLU case
@@ -207,11 +210,18 @@ status_t gemm_convolution_fwd_t::execute_forward_thr_nspc(const exec_ctx_t &ctx,
                                 args.dst_md = pd()->dst_md();
 
                                 for (size_t oc = start_oc; oc <= end_oc; oc++) {
-                                    // jcp.od is not part of jcp.os, so multiply
-                                    // jcp.od to get spatial offset.
-                                    args.l_offset = (g * jcp.oc + oc)
-                                            * (jcp.os * jcp.od);
-                                    post_ops_->execute(dst_arr[oc], args);
+                                    const dim_t cur_oh = oh + os / w_step;
+                                    const dim_t cur_ow = ow + os % w_step;
+                                    const dim_t spatial_off
+                                            = (od * jcp.oh + cur_oh) * jcp.ow
+                                            + cur_ow;
+                                    const dim_t channel
+                                            = n * jcp.ngroups * jcp.oc
+                                            + g * jcp.oc + oc;
+                                    args.l_offset = channel * jcp.os * jcp.od
+                                            + spatial_off;
+                                    post_ops_->execute(dst_arr[oc], args,
+                                            g * jcp.oc + oc);
                                 }
                             }
                         }
@@ -318,7 +328,8 @@ status_t gemm_convolution_fwd_t::execute_forward_ncsp(
                 // outermost "parallel". It is not good. Consider to use
                 // "parallel" here with number of threads passed as parameter
                 const dim_t oc_start = curr.g * jcp.oc + curr.oc;
-                if (jcp.with_eltwise || jcp.with_binary) {
+                if (jcp.with_eltwise || jcp.with_binary || jcp.with_depthwise
+                        || jcp.with_quantization) {
                     bool fast_relu_done = false;
                     if (jcp.with_eltwise && jcp.post_ops.len() == 1) {
                         // fast branch for ReLU case
@@ -351,7 +362,8 @@ status_t gemm_convolution_fwd_t::execute_forward_ncsp(
 
                             for (dim_t oS = 0; oS < m; ++oS) {
                                 d_[oS] += b;
-                                post_ops_->execute(d_[oS], args);
+                                post_ops_->execute(
+                                        d_[oS], args, oc_start + oc);
                                 args.l_offset++;
                             }
                         });

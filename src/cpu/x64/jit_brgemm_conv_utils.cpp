@@ -1255,8 +1255,13 @@ void brg_blocking_t::iterate_ker_block(brg_blocking_t &best_brgb,
                         || kh_block != kh || kw_block != kw
                         || kd_block_pad != kd || kh_block_pad != kh
                         || kw_block_pad != kw);
+        //if (exec_type == exec_base)
+        //    use_buffer = use_buffer || (maybe_use_buffer && iwp != iw);
+        // WA coredump: ws:2, pl: 1, will result r_pad=-1 and incorrect post ops jit kernel.
+        // case: onednn_verbose,exec,cpu,convolution,brgconv:avx512_core,forward_inference,src_f32::blocked:acb:f0 wei_f32:p:blocked:Acb16a:f0 bia_undef::undef::f0 dst_f32::blocked:acb:f0,attr-post-ops:sum:1:0:f32+eltwise_hardswish+binary_min:f32:0+binary_max:f32:0+binary_mul:f32:0+binary_add:f32:0+eltwise_round_half_to_even+binary_mul:f32:0+binary_add:f32:0 ,alg:convolution_direct,mb2_ic112oc6_iw7ow4kw1sw2dw0pw1,63700.4
         if (exec_type == exec_base)
-            use_buffer = use_buffer || (maybe_use_buffer && iwp != iw);
+            use_buffer = use_buffer || (maybe_use_buffer
+                            && (iwp != iw || (l_pad + nstl::max<dim_t>(0, r_pad)) > 0));
 
         const status_t st = estimate_brgemm_ur();
         if (st != status::success) continue;
@@ -2467,10 +2472,6 @@ status_t init_conf(jit_brgemm_conv_conf_t &jcp, cpu_isa_t isa,
 
     if (try_exec_type_res == false) return status::unimplemented;
 
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-    adjust_nthr(jcp, src_d, dst_d);
-#endif
-
     // ============ end blocking ===========================================
     jcp.brg_type
             = (jcp.use_uker && one_of(jcp.exec_type, exec_base, exec_trans))
@@ -2663,9 +2664,11 @@ status_t init_1x1_conf(jit_brgemm_conv_conf_t &jcp, cpu_isa_t isa,
         const dim_t ic_block = nstl::min<dim_t>(jcp.acc_simd_w, n_vnni_blocks)
                 * jcp.vnni_block;
 
-        jcp.extendable_k = jcp.ic > jcp.simd_w && jcp.ic % jcp.simd_w;
-
-        const bool do_zeropad = !jcp.is_bf32 && !jcp.extendable_k
+        // Keep the padded 1x1 path for AMX BF16/INT8 tails. The generic
+        // extendable-K path does not produce valid AMX tile dimensions for
+        // all 1x1 descriptors (for example IC=67, OC=63), so retain the
+        // established zero-padding policy here.
+        const bool do_zeropad = !jcp.is_bf32
                 && (jcp.ic % jcp.vnni_block != 0 || jcp.ic > ic_block);
         if (do_zeropad) jcp.ic = utils::rnd_up(jcp.ic, ic_block);
         const auto ic_padded_block = jcp.simd_w;
@@ -2726,10 +2729,6 @@ status_t init_1x1_conf(jit_brgemm_conv_conf_t &jcp, cpu_isa_t isa,
         if (cur_brgb.eff > best_brgb.eff) best_brgb = cur_brgb;
     }
     best_brgb.save_to_jcp(jcp);
-
-#if DNNL_CPU_THREADING_RUNTIME == DNNL_RUNTIME_THREADPOOL
-    adjust_nthr(jcp, src_d, dst_d);
-#endif
 
     // =============== end blocking =================================
 

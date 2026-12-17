@@ -310,7 +310,7 @@ void im2col_dt_3d(const conv_gemm_conf_t &jcp, const void *__restrict _imtr,
     const dim_t OHW = jcp.oh * jcp.ow;
 
     if (sd == 1 && sh == 1 && sw == 1 && dd == 1 && dh == 1 && dw == 1)
-        parallel_nd(jcp.kd, jcp.kh, jcp.kw, jcp.ic,
+        parallel_nd_legacy(jcp.kd, jcp.kh, jcp.kw, jcp.ic,
                 [&](dim_t kd, dim_t kh, dim_t kw, dim_t ic) {
             col_dt *__restrict col_loc = col + kd * col_kd_s + kh * col_kh_s
                     + kw * col_kw_s + ic * col_ic_s;
@@ -336,7 +336,7 @@ void im2col_dt_3d(const conv_gemm_conf_t &jcp, const void *__restrict _imtr,
             }
         });
     else if (sd == 2 && sh == 2 && sw == 2 && dd == 1 && dh == 1 && dw == 1)
-        parallel_nd(jcp.kd, jcp.kh, jcp.kw, jcp.ic,
+        parallel_nd_legacy(jcp.kd, jcp.kh, jcp.kw, jcp.ic,
                 [&](dim_t kd, dim_t kh, dim_t kw, dim_t ic) {
             col_dt *__restrict col_loc = col + kd * col_kd_s + kh * col_kh_s
                     + kw * col_kw_s + ic * col_ic_s;
@@ -366,7 +366,7 @@ void im2col_dt_3d(const conv_gemm_conf_t &jcp, const void *__restrict _imtr,
             }
         });
     else
-        parallel_nd(jcp.kd, jcp.kh, jcp.kw, jcp.ic,
+        parallel_nd_legacy(jcp.kd, jcp.kh, jcp.kw, jcp.ic,
                 [&](dim_t kd, dim_t kh, dim_t kw, dim_t ic) {
             col_dt *__restrict col_loc = col + kd * col_kd_s + kh * col_kh_s
                     + kw * col_kw_s + ic * col_ic_s;
@@ -507,7 +507,7 @@ void im2col(const conv_gemm_conf_t &jcp, const data_type_t *__restrict im,
         // Generated code is more optimized for stride_w == 1
         // because innermost loop is by width
         if (sw == 1)
-            parallel_nd(cb, jcp.kh, jcp.kw, oh_range,
+            parallel_nd_legacy(cb, jcp.kh, jcp.kw, oh_range,
                     [&](dim_t ic, dim_t kh, dim_t kw, dim_t ohr) {
                 const dim_t oh = ohr + oh_begin;
                 const dim_t ih = oh * sh - tp + kh * dh;
@@ -531,7 +531,7 @@ void im2col(const conv_gemm_conf_t &jcp, const data_type_t *__restrict im,
                     }
             });
         else
-            parallel_nd(cb, jcp.kh, jcp.kw, oh_range,
+            parallel_nd_legacy(cb, jcp.kh, jcp.kw, oh_range,
                     [&](dim_t ic, dim_t kh, dim_t kw, dim_t ohr) {
                 const dim_t oh = ohr + oh_begin;
                 const dim_t ih = oh * sh - tp + kh * dh;
@@ -662,7 +662,7 @@ void im2col_dt(const conv_gemm_conf_t &jcp, const void *__restrict _im,
             }
         }
     } else {
-        parallel_nd(jcp.kh, jcp.kw, jcp.ic, hb,
+        parallel_nd_legacy(jcp.kh, jcp.kw, jcp.ic, hb,
                 [&](dim_t kh, dim_t kw, dim_t ic, dim_t oh) {
             const dim_t hp = tp - kh * dh;
             const dim_t ih = (oh + hs) * sh - hp;
@@ -1165,9 +1165,9 @@ status_t init_conf(conv_gemm_conf_t &jcp,
 
         VDISPATCH_CONV_IC(
                 post_ops_ok(post_ops_ok_args_t(x64::avx512_core,
-                        {binary, eltwise, sum}, attr.post_ops_, &dst_d,
-                        sum_at_pos_0_only, sum_requires_scale_one,
-                        sum_requires_zp_zero)),
+                        {binary, eltwise, sum, prelu, depthwise, quantization},
+                        attr.post_ops_, &dst_d, sum_at_pos_0_only,
+                        sum_requires_scale_one, sum_requires_zp_zero)),
                 VERBOSE_UNSUPPORTED_POSTOP);
     }
 #endif
@@ -1179,6 +1179,9 @@ status_t init_conf(conv_gemm_conf_t &jcp,
     const int binary_ind = jcp.post_ops.find(primitive_kind::binary);
     const int prelu_ind = jcp.post_ops.find(primitive_kind::prelu);
     jcp.with_binary = !everyone_is(-1, binary_ind, prelu_ind);
+    jcp.with_depthwise = jcp.post_ops.find(primitive_kind::depthwise) != -1;
+    jcp.with_quantization
+            = jcp.post_ops.find(primitive_kind::quantization) != -1;
     const int sum_ind = jcp.post_ops.find(primitive_kind::sum);
     jcp.with_sum = sum_ind != -1;
 
@@ -2148,8 +2151,8 @@ status_t init_conf(conv_gemm_conf_t &jcp,
         if (size) scratchpad.book<int32_t>(key_conv_gemm_zp_src_comp, size);
     }
 
-    VDISPATCH_CONV_IC(
-            scratchpad.size() <= scratchpad_limit, VERBOSE_SCRATCHPAD_LIMIT);
+    // VDISPATCH_CONV_IC(
+    //         scratchpad.size() <= scratchpad_limit, VERBOSE_SCRATCHPAD_LIMIT);
 
     return status::success;
 }

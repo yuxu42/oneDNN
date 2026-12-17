@@ -99,6 +99,13 @@ private:
     /* binary post-ops operand */
     const Xbyak::Reg64 temp_offset_reg = r12;
 
+    const Xbyak::Reg64 reg_d_weights = r15;
+    const Xbyak::Reg64 reg_d_bias = r13;
+    int base_post_ops_data_offset = 0;
+    constexpr static int reg64_size = sizeof(int64_t);
+    const Vmm vmm_d_weights = Vmm(0);
+    const Vmm vmm_d_bias = Vmm(1);
+
     const Vmm vmm_wei = Vmm(0);
     /* used during bias/comp/scale section of store_output */
     const Vmm vmm_bias = Vmm(0);
@@ -191,9 +198,26 @@ struct jit_uni_x8s8s32x_fwd_kernel_t {
 
     jit_uni_x8s8s32x_fwd_kernel_t(const jit_conv_conf_t &ajcp,
             const primitive_attr_t &attr, const memory_desc_t &dst_md)
-        : kernel_(utils::make_unique<
-                  jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Xbyak::Ymm>>(
-                  ajcp, attr, dst_md)) {}
+        : kernel_(nullptr) {
+        const dim_t ch_block
+                = ajcp.is_depthwise ? ajcp.ch_block : ajcp.ic_block;
+        switch (ch_block) {
+            case 8:
+                if (isa == avx2) {
+                    kernel_ = utils::make_unique<
+                            jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Xbyak::Ymm>>(
+                            ajcp, attr, dst_md);
+                } else
+                    assert(!"invalid channel blocking for current ISA");
+                return;
+            case 4:
+                kernel_ = utils::make_unique<
+                        jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Xbyak::Xmm>>(
+                        ajcp, attr, dst_md);
+                return;
+            default: assert(!"invalid channel blocking");
+        }
+    }
 
     status_t create_kernel() {
         if (kernel_) return kernel_->create_kernel();

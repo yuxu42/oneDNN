@@ -58,11 +58,12 @@ jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::jit_uni_x8s8s32x_fwd_kernel_vmm_t(
         const jit_conv_conf_t &ajcp, const primitive_attr_t &attr,
         const memory_desc_t &dst_md)
     : jit_generator_t(jit_name(), isa), jcp(ajcp), attr_(attr) {
-    if (jcp.with_eltwise || jcp.with_binary || jcp.with_sum) {
+    if (jcp.with_eltwise || jcp.with_binary || jcp.with_sum
+            || jcp.with_depthwise || jcp.with_quantization) {
         using namespace binary_injector;
         static constexpr bool preserve_gpr = true;
-        static constexpr bool preserve_vmm = false;
-        static constexpr size_t helper_vmm_idx = 15;
+        static constexpr bool preserve_vmm = true;
+        static constexpr size_t helper_vmm_idx = 2;
         const int block_tail = (jcp.is_depthwise ? jcp.ch_block : jcp.oc_block)
                 % isa_simd_width_;
         const int tail_size = block_tail
@@ -76,11 +77,14 @@ jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::jit_uni_x8s8s32x_fwd_kernel_vmm_t(
                 memory_desc_wrapper(dst_md), tail_size, true};
         const static_params_t static_params {
                 this->param1, rhs_arg_static_params};
+        const quantization_injector::static_params_t quantization_static_params {
+                vmm_d_weights.getIdx(), vmm_d_bias.getIdx(), reg_d_weights,
+                reg_d_bias};
 
         postops_injector_
                 = utils::make_unique<injector::jit_uni_postops_injector_t<
                         typename cpu_isa_traits_t<isa>::Vmm>>(this,
-                        jcp.post_ops, static_params,
+                        jcp.post_ops, static_params, quantization_static_params,
                         /* inject_sum = */ jcp.with_sum);
     }
 }
@@ -132,7 +136,22 @@ template <cpu_isa_t isa, typename Vmm>
 void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::apply_postops(
         const int nb_oc_block, const int ur_w, const bool last_oc_block_flag,
         const int oc_block) {
-    if (jcp.with_eltwise || jcp.with_binary || jcp.with_sum) {
+    if (jcp.with_eltwise || jcp.with_binary || jcp.with_sum
+            || jcp.with_depthwise || jcp.with_quantization) {
+        std::map<size_t, int> vmm_idx_off;
+        iterate(nb_oc_block, ur_w,
+                [&](const bool, const int k, const int j) {
+            vmm_idx_off.emplace(vmm_out_idx(j, k),
+                    k * oc_block * sizeof(float));
+        });
+        const depthwise_injector::dynamic_params_t ddp {vmm_d_weights.getIdx(),
+                vmm_d_bias.getIdx(), reg_d_weights, reg_d_bias,
+                ptr[this->param1 + GET_OFF(oc_off)], vmm_idx_off, this->rsp,
+                base_post_ops_data_offset};
+        const quantization_injector::dynamic_params_t qdp {
+                ptr[this->param1 + GET_OFF(oc_off)], vmm_idx_off, jcp.dst_dt,
+                this->rsp, base_post_ops_data_offset};
+
         vmm_index_set_t vmm_idxs;
         // Sum post-op requires binary parameters to be set.
         if (jcp.with_binary || jcp.with_sum) {
@@ -154,13 +173,15 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::apply_postops(
                 if (mask_flag) rhs_arg_params.vmm_tail_idx_.emplace(vmm_idx);
             });
 
-            postops_injector_->compute_vector_range(vmm_idxs, rhs_arg_params);
+            postops_injector_->compute_vector_range(
+                    vmm_idxs, rhs_arg_params, ddp, qdp);
         } else {
             iterate(nb_oc_block, ur_w,
                     [&](const bool, const int k, const int j) {
                 vmm_idxs.emplace(vmm_out_idx(j, k));
             });
-            postops_injector_->compute_vector_range(vmm_idxs);
+            postops_injector_->compute_vector_range(vmm_idxs,
+                    binary_injector::rhs_arg_dynamic_params_t(), ddp, qdp);
         }
     }
 }
@@ -371,6 +392,7 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::compute_ker_dw(int ur_w,
     const bool compute_kernel = IMPLICATION(h_padded, jcp.signed_input);
 
     if (jcp.src_zero_point) {
+        base_post_ops_data_offset += reg64_size;
         push(aux_reg_ker_d);
         mov(reg_src_zero_point, ptr[param1 + GET_OFF(src_zero_point)]);
         uni_vpbroadcastd(vmm_zp, ptr[reg_src_zero_point]);
@@ -503,7 +525,10 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::compute_ker_dw(int ur_w,
         }
     }
 
-    if (jcp.src_zero_point) pop(aux_reg_ker_d);
+    if (jcp.src_zero_point) {
+        pop(aux_reg_ker_d);
+        base_post_ops_data_offset -= reg64_size;
+    }
 }
 
 template <cpu_isa_t isa, typename Vmm>
@@ -527,6 +552,7 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::compute_ker(int ur_w,
     assert(IMPLICATION(h_padded, jcp.src_zero_point || jcp.signed_input));
 
     if (jcp.src_zero_point) {
+        base_post_ops_data_offset += reg64_size;
         push(aux_reg_ker_d);
         mov(reg_src_zero_point, ptr[param1 + GET_OFF(src_zero_point)]);
     }
@@ -661,7 +687,10 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::compute_ker(int ur_w,
             }
         }
     }
-    if (jcp.src_zero_point) pop(aux_reg_ker_d);
+    if (jcp.src_zero_point) {
+        pop(aux_reg_ker_d);
+        base_post_ops_data_offset -= reg64_size;
+    }
 }
 
 template <cpu_isa_t isa, typename Vmm>
@@ -911,6 +940,9 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::generate() {
     int out_shift = static_cast<int>(jcp.typesize_out
             * (jcp.ur_w * jcp.oc_without_padding * jcp.ngroups));
     preamble();
+    if (postops_injector_)
+        postops_injector_->push_post_ops_data_on_stack(this->param1,
+                GET_OFF(post_ops_binary_rhs_arg_vec), reg_inp, reg_out);
 
     if (jcp.is_depthwise) {
         const bool is_zero_point = jcp.src_zero_point || jcp.dst_zero_point;
@@ -1244,6 +1276,7 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::generate() {
     L(done_compute);
     assert(ow_block_jmp_table.size() == static_cast<size_t>(label_cntr));
 
+    if (postops_injector_) postops_injector_->reset_stack_pointer();
     postamble();
 
     if (jcp.with_eltwise || jcp.with_sum)
@@ -1352,20 +1385,24 @@ status_t jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_conf(jit_conv_conf_t &jcp,
     VDISPATCH_CONV_IC(!(is_3d && jcp.is_depthwise), VERBOSE_UNSUPPORTED_FEATURE,
             "unsupported depthwise implementation for 3D convolution");
 
+    const bool is_avx2 = isa == avx2;
     if (jcp.is_depthwise) {
-        jcp.ch_block = 8;
+        jcp.ch_block = is_avx2 ? 8 : 4;
         jcp.ic_block = 1;
         jcp.oc_block = 1;
     } else {
         jcp.ch_block = 1;
-        jcp.ic_block = 8;
-        jcp.oc_block = 8;
+        jcp.ic_block = is_avx2 ? 8 : 4;
+        jcp.oc_block = is_avx2 ? 8 : 4;
 
-        // Grouped convolutions don't support channel padding, only non-grouped
-        // ones are padded to the block.
         if (jcp.ngroups == 1) {
             jcp.oc = rnd_up(jcp.oc, jcp.oc_block);
             jcp.ic = rnd_up(jcp.ic, jcp.ic_block);
+        } else if (jcp.ic % jcp.ic_block != 0
+                || jcp.oc % jcp.oc_block != 0) {
+            // Grouped convolutions cannot pad channels. The AVX2 four-channel
+            // fallback is also valid for SSE's XMM kernel.
+            jcp.oc_block = jcp.ic_block = 4;
         }
         VDISPATCH_CONV_IC(
                 !(jcp.ic % jcp.ic_block != 0 || jcp.oc % jcp.oc_block != 0),
@@ -1390,14 +1427,31 @@ status_t jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_conf(jit_conv_conf_t &jcp,
         const int c_mask = 0x1,
                   g_mask = 0x3; // mask for i/o-channel and ngroups
         format_tag_t wei_tag;
-        if (is_1d) {
-            wei_tag = with_groups ? jcp.is_depthwise ? Goiw8g : gOIw2i8o4i
-                                  : OIw2i8o4i;
+        if (jcp.ic_block == 8 || jcp.ch_block == 8) {
+            if (is_1d) {
+                wei_tag = with_groups ? jcp.is_depthwise ? Goiw8g : gOIw2i8o4i
+                                      : OIw2i8o4i;
+            } else if (is_2d) {
+                wei_tag = with_groups
+                        ? jcp.is_depthwise ? Goihw8g : gOIhw2i8o4i
+                        : OIhw2i8o4i;
+            } else {
+                wei_tag = with_groups
+                        ? jcp.is_depthwise ? Goidhw8g : gOIdhw2i8o4i
+                        : OIdhw2i8o4i;
+            }
+        } else if (is_avx2) {
+            assert(with_groups && jcp.ic_block == 4);
+            wei_tag = is_3d ? gOIdhw4o4i : is_2d ? gOIhw4o4i : gOIw4o4i;
+        } else if (is_1d) {
+            wei_tag = with_groups ? jcp.is_depthwise ? Goiw4g : gOIw4o4i
+                                  : OIw4o4i;
         } else if (is_2d) {
-            wei_tag = with_groups ? jcp.is_depthwise ? Goihw8g : gOIhw2i8o4i
-                                  : OIhw2i8o4i;
+            wei_tag = with_groups ? jcp.is_depthwise ? Goihw4g : gOIhw4o4i
+                                  : OIhw4o4i;
         } else {
-            wei_tag = with_groups ? gOIdhw2i8o4i : OIdhw2i8o4i;
+            wei_tag = with_groups ? jcp.is_depthwise ? Goidhw4g : gOIdhw4o4i
+                                  : OIdhw4o4i;
         }
         memory_desc_t want_wei_md = weights_md;
         CHECK_BOOL(memory_desc_init_by_tag(want_wei_md, wei_tag));
@@ -1463,13 +1517,16 @@ status_t jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_conf(jit_conv_conf_t &jcp,
     jcp.with_binary = !everyone_is(-1, binary_ind, prelu_ind);
     const int sum_ind = post_ops.find(primitive_kind::sum);
     jcp.with_sum = sum_ind != -1;
+    jcp.with_depthwise = post_ops.find(primitive_kind::depthwise) != -1;
+    jcp.with_quantization
+            = post_ops.find(primitive_kind::quantization) != -1;
 
     jcp.post_ops = post_ops;
 
     using namespace injector;
 
     const bool post_ops_ok_ = post_ops_ok(post_ops_ok_args_t(isa,
-            {eltwise, binary, sum}, jcp.post_ops, &dst_d, false, false, false));
+            {eltwise, binary, sum, depthwise, quantization}, jcp.post_ops, &dst_d, false, false, false));
     VDISPATCH_CONV_IC(post_ops_ok_, VERBOSE_UNSUPPORTED_POSTOP);
 
     jcp.typesize_in
@@ -1620,7 +1677,10 @@ void jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_scratchpad(
 }
 
 template struct jit_uni_x8s8s32x_fwd_kernel_vmm_t<avx2, Ymm>;
+template struct jit_uni_x8s8s32x_fwd_kernel_vmm_t<avx2, Xmm>;
+template struct jit_uni_x8s8s32x_fwd_kernel_vmm_t<sse41, Xmm>;
 template struct jit_uni_x8s8s32x_fwd_kernel_t<avx2>;
+template struct jit_uni_x8s8s32x_fwd_kernel_t<sse41>;
 
 } // namespace x64
 } // namespace cpu

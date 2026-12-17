@@ -92,7 +92,13 @@ gemm_bf16_convolution_fwd_t::pp_ker_t::pp_ker_t(const pd_t *pd)
         return;
 
     const auto &post_ops = jcp_.post_ops;
-    if (jcp_.with_eltwise || jcp_.with_binary) {
+    const bool with_legacy_post_ops
+            = jcp_.with_depthwise || jcp_.with_quantization;
+    if (with_legacy_post_ops) {
+        vreg_d_weights_idx_ = data_reg_base_idx_++;
+        vreg_d_bias_idx_ = data_reg_base_idx_++;
+    }
+    if (jcp_.with_eltwise || jcp_.with_binary || with_legacy_post_ops) {
 #define PARAM_OFF(field) offsetof(ker_args_t, field)
         static constexpr bool preserve_gpr = true;
         static constexpr bool preserve_vmm = true;
@@ -109,12 +115,15 @@ gemm_bf16_convolution_fwd_t::pp_ker_t::pp_ker_t(const pd_t *pd)
         static constexpr bool save_state = true;
         const eltwise_injector::static_params_t eltwise_static_params {
                 save_state, reserved_eltwise_gpr, reserved_eltwise_maskr};
+        const quantization_injector::static_params_t
+                quantization_static_params {vreg_d_weights_idx_,
+                        vreg_d_bias_idx_, reg_d_weights, reg_d_bias};
 
         postops_injector_ = utils::make_unique<
                 injector::jit_uni_postops_injector_t<Xbyak::Zmm>>(
                 // Sum is applied in the kernel's own store sequence.
                 this, post_ops, binary_static_params, eltwise_static_params,
-                /* inject_sum = */ false);
+                quantization_static_params, /* inject_sum = */ false);
 #undef PARAM_OFF
     }
 
@@ -143,7 +152,15 @@ gemm_bf16_convolution_fwd_t::pp_ker_t::pp_ker_t(const pd_t *pd)
 void gemm_bf16_convolution_fwd_t::pp_ker_t::apply_postops(
         const bool apply_mask, const dim_t out_offset, const int vmm_idx) {
 #define PARAM_OFF(x) offsetof(ker_args_t, x)
-    if (jcp_.with_eltwise || jcp_.with_binary) {
+    if (jcp_.with_eltwise || jcp_.with_binary || jcp_.with_depthwise
+            || jcp_.with_quantization) {
+        std::map<size_t, int> vmm_idx_off {{static_cast<size_t>(vmm_idx), 0}};
+        const depthwise_injector::dynamic_params_t ddp {vreg_d_weights_idx_,
+                vreg_d_bias_idx_, reg_d_weights, reg_d_bias, reg_oc_offset,
+                vmm_idx_off, rsp, 0};
+        const quantization_injector::dynamic_params_t qdp {
+                reg_oc_offset, vmm_idx_off, dst_dt_, rsp, 0};
+
         if (jcp_.with_binary) {
             binary_injector::rhs_arg_dynamic_params_t rhs_arg_params;
             rhs_arg_params.vmm_idx_to_out_reg.emplace(vmm_idx, reg_dst);
@@ -151,9 +168,13 @@ void gemm_bf16_convolution_fwd_t::pp_ker_t::apply_postops(
                     vmm_idx, out_offset * types::data_type_size(dst_dt_));
             if (apply_mask) rhs_arg_params.vmm_tail_idx_.emplace(vmm_idx);
 
-            postops_injector_->compute_vector(vmm_idx, rhs_arg_params);
-        } else
-            postops_injector_->compute_vector(vmm_idx);
+            postops_injector_->compute_vector_range({vmm_idx}, rhs_arg_params,
+                    ddp, qdp, /* is_broadcast = */ true);
+        } else {
+            postops_injector_->compute_vector_range({vmm_idx},
+                    binary_injector::rhs_arg_dynamic_params_t(), ddp, qdp,
+                    /* is_broadcast = */ true);
+        }
     }
 #undef PARAM_OFF
 }
@@ -171,6 +192,11 @@ void gemm_bf16_convolution_fwd_t::pp_ker_t::generate() {
 #endif
 
 #define PARAM_OFF(x) offsetof(ker_args_t, x)
+    if (jcp_.with_depthwise || jcp_.with_quantization)
+        postops_injector_->push_post_ops_data_on_stack(reg_param,
+                PARAM_OFF(post_ops_binary_rhs_arg_vec), reg_rem_mask,
+                reg_d_bias);
+
     mov(reg_dst_base, ptr[reg_param + PARAM_OFF(dst)]);
     mov(reg_acc_base, ptr[reg_param + PARAM_OFF(acc)]);
     if (jcp_.with_bias) mov(reg_bias, ptr[reg_param + PARAM_OFF(bias)]);
@@ -178,6 +204,10 @@ void gemm_bf16_convolution_fwd_t::pp_ker_t::generate() {
     mov(reg_acc_str, ptr[reg_param + PARAM_OFF(acc_stride_in_bytes)]);
     mov(reg_len, ptr[reg_param + PARAM_OFF(spatial_length)]);
     mov(reg_oc_iter, ptr[reg_param + PARAM_OFF(oc_work)]);
+    if (jcp_.with_depthwise || jcp_.with_quantization) {
+        mov(reg_oc_offset, ptr[reg_param + PARAM_OFF(g_oc_offset)]);
+        shl(reg_oc_offset, 2); // legacy post-op offsets are in bytes.
+    }
 
     if (do_sum_)
         vbroadcastss(vreg_sum_scale, ptr[reg_param + PARAM_OFF(sum_scale)]);
@@ -291,12 +321,16 @@ void gemm_bf16_convolution_fwd_t::pp_ker_t::generate() {
     add(reg_dst_base, reg_dst_str);
     add(reg_acc_base, reg_acc_str);
     if (jcp_.with_bias) add(reg_bias, sizeof(acc_data_t));
+    if (jcp_.with_depthwise || jcp_.with_quantization)
+        add(reg_oc_offset, sizeof(float));
 
     dec(reg_oc_iter);
     jnz(oc_loop, T_NEAR); // oc_loop end
 
     L(oc_loop_end);
 
+    if (jcp_.with_depthwise || jcp_.with_quantization)
+        postops_injector_->reset_stack_pointer();
     postamble();
 
     if (jcp_.with_eltwise)

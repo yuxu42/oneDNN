@@ -38,11 +38,13 @@
 
 /* in order to make selinux happy memory that would be marked with X-bit should
  * be obtained with mmap */
-#if !defined(XBYAK_USE_MMAP_ALLOCATOR)
-#define XBYAK_USE_MMAP_ALLOCATOR
-#endif
+// #if !defined(XBYAK_USE_MMAP_ALLOCATOR)
+// #define XBYAK_USE_MMAP_ALLOCATOR
+// #endif
 
-#if defined(NDEBUG) && !defined(XBYAK_NO_EXCEPTION)
+// OpenVINO fork: XBYAK_NO_EXCEPTION is controlled by the DNNL_XBYAK_NO_EXCEPTION
+// cmake option (ON by default), so that it can be explicitly disabled.
+#ifdef DNNL_XBYAK_NO_EXCEPTION
 #define XBYAK_NO_EXCEPTION
 #endif
 
@@ -76,7 +78,8 @@ enum cpu_isa_bit_t : unsigned {
     zmm_bit = 1u << 6,
     amx_tile_bit = 1u << 7,
 
-    // re-using xmm, ymm and zmm bits for avx2 and avx512.
+    // re-use vector-width bits for legacy SSE/AVX and newer ISAs.
+    sse41_bit = xmm_bit,
     evex_core_bit = 1u << 8,
     avx2_bit = 1u << 9,
     vex_vnni_bit = 1u << 10,
@@ -89,6 +92,7 @@ enum cpu_isa_bit_t : unsigned {
     amx_fp16_bit = 1u << 17,
     amx_2_bit = 1u << 18,
     ace_bit = 1u << 19,
+    avx512_vpopcnt_bit = 1u << 20,
 
     // Fill in hints from most significant bit to least significant bit
     prefer_ymm_bit = 1u << (cpu_isa_total_bits - 1),
@@ -128,7 +132,8 @@ inline bool is_hints_bit_set(cpu_isa_bit_t hint_bit, bool soft) {
 
 enum cpu_isa_t : unsigned {
     isa_undef = 0u,
-    avx2 = avx2_bit | ymm_bit | xmm_bit,
+    sse41 = sse41_bit,
+    avx2 = avx2_bit | ymm_bit | sse41,
     avx2_vnni = vex_vnni_bit | avx2,
     avx2_vnni_2 = avx2_vnni | vex_vnni_2_bit,
     avx512_core = evex_core_bit | zmm_bit | avx2,
@@ -155,6 +160,7 @@ enum cpu_isa_t : unsigned {
     // avx10_2_amx_2: the TMUL and ACE palettes are independent, so that would
     // claim TMUL compute support an ACE-only part does not have.
     avx10_2_ace = avx10_2 | amx_tile | ace_bit,
+    avx512_vpopcnt = avx512_vpopcnt_bit,
     // NOTES: 1. isa_all by default has no isa specific hints
     //        2. avx10_2_ace is under preview support and turned off by
     //           default. It is enabled only when the max CPU ISA is explicitly
@@ -282,6 +288,16 @@ struct cpu_isa_traits_t<isa_all> {
 };
 
 template <>
+struct cpu_isa_traits_t<sse41> {
+    using Vmm = Xbyak::Xmm;
+    static constexpr int vlen_shift = 4;
+    static constexpr int vlen = vreg_traits_t<Vmm>::vlen;
+    static constexpr int n_vregs = 16;
+    static constexpr dnnl_cpu_isa_t user_option_val = dnnl_cpu_isa_sse41;
+    static constexpr const char *user_option_env = "sse41";
+};
+
+template <>
 struct cpu_isa_traits_t<avx2> {
     using Vmm = Xbyak::Ymm;
     static constexpr int vlen_shift = 5;
@@ -371,6 +387,13 @@ struct cpu_isa_traits_t<avx10_2_ace> : public cpu_isa_traits_t<avx10_2> {
     static constexpr const char *user_option_env = "avx10_2_ace";
 };
 
+template <>
+struct cpu_isa_traits_t<avx512_vpopcnt> {
+    static constexpr dnnl_cpu_isa_t user_option_val
+            = dnnl_cpu_isa_avx512_vpopcnt;
+    static constexpr const char *user_option_env = "AVX512_VPOPCNT";
+};
+
 inline const Xbyak::util::Cpu &cpu() {
     const static Xbyak::util::Cpu cpu_;
     return cpu_;
@@ -435,6 +458,7 @@ inline bool mayiuse(const cpu_isa_t cpu_isa, bool soft = false) {
     if (cpu_avx10_version < isa_avx10_version) return false;
 
     switch (cpu_isa) {
+        case sse41: return cpu().has(Cpu::tSSE41);
         case avx2: REG_AVX2_ISA(return cpu().has(Cpu::tAVX2));
         case avx2_vnni:
             REG_AVX2_ISA(
@@ -491,6 +515,8 @@ inline bool mayiuse(const cpu_isa_t cpu_isa, bool soft = false) {
             REG_AMX_ISA(return mayiuse(avx10_2, soft) && mayiuse(amx_tile, soft)
                     && cpu().has(Cpu::tAMX_AVX512) && cpu().has(Cpu::tAMX_MOVRS)
                     && cpu().has(Cpu::tAMX_FP8));
+        case avx512_vpopcnt:
+            REG_AVX512_ISA(return cpu().has(Cpu::tAVX512_VPOPCNTDQ));
         case avx10_2_ace:
             // ACE v1 detection:
             //   1. AVX10.2
@@ -559,27 +585,33 @@ inline bool isa_has_amx_movrs(cpu_isa_t isa) {
 inline int isa_max_vlen(cpu_isa_t isa) {
     const bool is_avx512 = is_superset(isa, avx512_core);
     const bool is_avx2 = is_superset(isa, avx2);
+    const bool is_sse41 = is_superset(isa, sse41);
 
-    assert(utils::one_of(true, is_avx512, is_avx2));
-    MAYBE_UNUSED(is_avx2);
+    assert(utils::one_of(true, is_avx512, is_avx2, is_sse41));
+    MAYBE_UNUSED(is_sse41);
 
     if (is_avx512)
         return cpu_isa_traits_t<avx512_core>::vlen;
-    else
+    else if (is_avx2)
         return cpu_isa_traits_t<avx2>::vlen;
+    else
+        return cpu_isa_traits_t<sse41>::vlen;
 }
 
 inline int isa_num_vregs(cpu_isa_t isa) {
     const bool is_avx512 = is_superset(isa, avx512_core);
     const bool is_avx2 = is_superset(isa, avx2);
+    const bool is_sse41 = is_superset(isa, sse41);
 
-    assert(utils::one_of(true, is_avx512, is_avx2));
-    MAYBE_UNUSED(is_avx2);
+    assert(utils::one_of(true, is_avx512, is_avx2, is_sse41));
+    MAYBE_UNUSED(is_sse41);
 
     if (is_avx512)
         return cpu_isa_traits_t<avx512_core>::n_vregs;
-    else
+    else if (is_avx2)
         return cpu_isa_traits_t<avx2>::n_vregs;
+    else
+        return cpu_isa_traits_t<sse41>::n_vregs;
 }
 
 } // namespace
@@ -589,6 +621,7 @@ inline int isa_num_vregs(cpu_isa_t isa) {
 /* clang-format off */
 #define JIT_IMPL_NAME_HELPER(prefix, isa, suffix_if_any) \
     ((isa) == isa_undef ? prefix STRINGIFY(undef) : \
+    (isa) == sse41 ? prefix STRINGIFY(sse41) : \
     (isa) == avx2 ? prefix STRINGIFY(avx2) : \
     (isa) == avx2_vnni ? prefix STRINGIFY(avx2_vnni) : \
     (isa) == avx2_vnni_2 ? prefix STRINGIFY(avx2_vnni_2) : \
@@ -634,11 +667,17 @@ inline size_t data_type_vnni_granularity(const data_type_t data_type) {
         case f32:
         case s32: return size_t(1);
         case f16:
-        case bf16: return size_t(2);
+        case bf16:
+        case s4:
+        case u4:
+        case nf4:
+        case f4_e2m1: return size_t(2);
         case f8_e5m2:
         case f8_e4m3:
         case s8:
-        case u8: return size_t(4);
+        case u8:
+        case u2:
+        case u3: return size_t(4);
         case data_type::undef:
         default: assert(!"unknown data_type");
     }

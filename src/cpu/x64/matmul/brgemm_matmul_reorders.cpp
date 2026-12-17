@@ -81,14 +81,10 @@ status_t calculate_plain_transpose_blocks(dim_t &batch, dim_t &M, dim_t &K,
     }
 
     memory_desc_t src_md_reduced, dst_md_reduced;
-    VDISPATCH_REORDER_IC(memory_desc_reshape(src_md_reduced, src_md,
-                                 non_unit_dim, non_unit_dims)
-                    == status::success,
-            VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "src");
-    VDISPATCH_REORDER_IC(memory_desc_reshape(dst_md_reduced, dst_md,
-                                 non_unit_dim, non_unit_dims)
-                    == status::success,
-            VERBOSE_UNSUPPORTED_TENSOR_LAYOUT, "dst");
+    CHECK(memory_desc_reshape(
+            src_md_reduced, src_md, non_unit_dim, non_unit_dims));
+    CHECK(memory_desc_reshape(
+            dst_md_reduced, dst_md, non_unit_dim, non_unit_dims));
 
     const memory_desc_wrapper id(src_md_reduced), od(dst_md_reduced);
 
@@ -297,7 +293,9 @@ status_t brgemm_matmul_copy_reorder_t::pd_t::init(const engine_t *engine,
             && IMPLICATION(type_i != type_o,
                     utils::one_of(type_o, data_type::f32, data_type::f16,
                             data_type::bf16)
-                            && is_int_weights)
+                            && (is_int_weights
+                                    || (type_i == data_type::f32
+                                            && type_o == data_type::bf16)))
             // Plain transpose is supported only for f32. Consider
             // adding other datatypes for potential performance improvement.
             && IMPLICATION(is_plain,

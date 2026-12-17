@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cassert>
 
+#include "dnnl_sel_build.hpp"
 #include "dnnl_thread.hpp"
 #include "dnnl_traits.hpp"
 #include "stream.hpp"
@@ -26,6 +27,7 @@
 #include "memory.hpp"
 #include "primitive_exec_types.hpp"
 
+using namespace dnnl;
 using namespace dnnl::impl;
 using namespace dnnl::impl::data_type;
 using namespace dnnl::impl::status;
@@ -378,6 +380,8 @@ static status_t zero_pad(const memory_t *memory, const exec_ctx_t &ctx) {
         case s32:
         case s8:
         case u8:
+        case bin:
+        case nf4:
         case f64: return typed_zero_pad(memory, ctx, types::data_type_size(dt));
         default: assert(!"memory is undefined"); return unimplemented;
     }
