@@ -2259,7 +2259,10 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
                     VERBOSE_RUNTIMEDIM_UNSUPPORTED);
             VCONDCHECK_BG(weights_d.format_kind() == format_kind::any
                             || (weights_d.is_blocking_desc()
-                                    && weights_d.is_dense()),
+                                    && weights_d.is_plain_dense()
+                                    && weights_d.nelems()
+                                            == weights_d.nelems(true)
+                                    && weights_d.offset0() == 0),
                     VERBOSE_UNSUPPORTED_TAG);
             bgmmc.wei_unpack_src_dt = user_wei_dt;
             bgmmc.wei_unpack_nelems = weights_d.nelems();
@@ -2647,6 +2650,31 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
                 bgmmc.wei_zp_batch_stride = num_k_groups * n_factor;
             }
         }
+    }
+
+    // [FORK] u2/u3 ZPs cannot be handed to the byte-addressable copy-B
+    // kernels: their fallback load treats unknown types as s32. Unpack using
+    // the same bounded bit-stream decoder as weights, preserving public attrs.
+    if (bgmmc.wei_unpack_src_dt != data_type::undef && has_wei_zp
+            && one_of(bgmmc.wei_zp_dt, u2, u3)) {
+        const int mask = wei_zp.get_mask();
+        const int batch_mask = (1 << (weights_d.ndims() - 2)) - 1;
+        // The driver uses a full flattened weights-batch index. A partial
+        // batch mask needs separate broadcast indexing, so retain fallback.
+        VCONDCHECK_BG((mask & batch_mask) == 0
+                        || (mask & batch_mask) == batch_mask,
+                VERBOSE_UNSUPPORTED_ZP_CFG);
+        bgmmc.wei_zp_unpack_src_dt = bgmmc.wei_zp_dt;
+        bgmmc.wei_zp_unpack_nelems = 1;
+        for (int d = 0; d < weights_d.ndims(); ++d) {
+            if (!(mask & (1 << d))) continue;
+            const dim_t group = d >= weights_d.ndims() - 2
+                    ? wei_zp.get_group(d - (weights_d.ndims() - 2))
+                    : 1;
+            bgmmc.wei_zp_unpack_nelems
+                    *= div_up(weights_d.dims()[d], group);
+        }
+        bgmmc.wei_zp_dt = u8;
     }
 
     bgmmc.is_gemv = is_gemv_applicable(
@@ -3563,9 +3591,13 @@ void init_scratchpad(memory_tracking::registrar_t &scratchpad,
         brgemm_matmul_per_mn_comp_t::book_scratchpad(scratchpad, bgmmc);
 
     if (bgmmc.wei_unpack_src_dt != data_type::undef) {
-        // 64 extra bytes keep vectorized tails of the unpacking in bounds.
+        // Private guard bytes keep copy-B vector tails in bounds. Packed ZPs
+        // (when present) occupy a separate guarded suffix after the weights.
         scratchpad.book(key_brgemm_primitive_decomp_buf,
-                static_cast<size_t>(bgmmc.wei_unpack_nelems) + 64,
+                static_cast<size_t>(bgmmc.wei_unpack_nelems) + 64
+                        + (bgmmc.wei_zp_unpack_nelems > 0
+                                        ? bgmmc.wei_zp_unpack_nelems + 64
+                                        : 0),
                 default_data_align, 64);
     }
     if (bgmmc.wei_unpack_scales_nelems > 0)

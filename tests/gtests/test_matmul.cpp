@@ -23,6 +23,60 @@
 
 namespace dnnl {
 
+// [FORK] Sub-byte storage sizes round up: density must be checked in elements,
+// and explicit strides must be inspected before being copied into the md.
+TEST(matmul_u23_density, explicit_strides) {
+    for (auto dt : {memory::data_type::u2, memory::data_type::u3}) {
+        EXPECT_NO_THROW((memory::desc({2, 2}, dt, memory::dims {2, 1})));
+        EXPECT_NO_THROW((memory::desc({2, 2}, dt, memory::dims {1, 2})));
+        EXPECT_NO_THROW((memory::desc(
+                {1, 2, 2}, dt, memory::dims {999, 2, 1})));
+        EXPECT_NO_THROW((memory::desc(
+                {1, 2, 2}, dt, memory::dims {0, 2, 1})));
+        EXPECT_ANY_THROW((memory::desc({2, 2}, dt, memory::dims {3, 1})));
+        EXPECT_ANY_THROW((memory::desc({2, 2}, dt, memory::dims {1, 1})));
+        EXPECT_ANY_THROW((memory::desc(
+                {1, 2, 2}, dt, memory::dims {999, 3, 1})));
+    }
+}
+
+TEST(matmul_u23_density, gapped_submemory_falls_back) {
+    SKIP_IF(get_test_engine_kind() != engine::kind::cpu, "CPU-only regression");
+    auto eng = get_test_engine();
+    using dt = memory::data_type;
+    using tag = memory::format_tag;
+    auto wei_md = memory::desc({4, 4}, dt::u3, tag::ab)
+                          .submemory_desc({2, 2}, {0, 0});
+    primitive_attr attr;
+    attr.set_fpmath_mode(fpmath_mode::strict, true);
+    attr.set_scales(DNNL_ARG_WEIGHTS, 2, {}, dt::f32);
+    attr.set_zero_points(DNNL_ARG_WEIGHTS, 2, {}, dt::u8);
+    matmul::primitive_desc pd(eng, memory::desc({1, 2}, dt::f32, tag::ab),
+            wei_md, memory::desc({1, 2}, dt::f32, tag::ab), attr);
+    EXPECT_EQ(std::string(pd.impl_info_str()).find("brg_matmul"),
+            std::string::npos);
+    // Value 7 at physical element 5 (the second row's second column).
+    std::vector<uint8_t> wei {0, 0x80, 0x03}, zp {0, 0};
+    std::vector<float> src {1, 1}, dst(2), scales {1, 1};
+    memory a(pd.src_desc(), eng, src.data());
+    memory b(wei_md, eng, wei.data());
+    memory c(pd.dst_desc(), eng, dst.data());
+    memory sc(pd.query_md(query::exec_arg_md,
+                      DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS),
+            eng, scales.data());
+    memory z(pd.query_md(query::exec_arg_md,
+                     DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS),
+            eng, zp.data());
+    auto strm = make_stream(eng);
+    matmul(pd).execute(strm,
+            {{DNNL_ARG_SRC, a}, {DNNL_ARG_WEIGHTS, b}, {DNNL_ARG_DST, c},
+                    {DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS, sc},
+                    {DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS, z}});
+    strm.wait();
+    EXPECT_EQ(dst[0], 0.f);
+    EXPECT_EQ(dst[1], 7.f);
+}
+
 namespace P {
 // Common
 unsigned NONE = 0u;

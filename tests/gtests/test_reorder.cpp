@@ -27,6 +27,45 @@
 
 namespace dnnl {
 
+// [FORK] Dense packed rows can share a byte / three-byte storage unit.
+// Execute repeatedly with the test stream's threadpool to guard ownership.
+TEST(reorder_u23_dense, repeated_odd_rows) {
+    SKIP_IF(get_test_engine_kind() != engine::kind::cpu, "CPU-only regression");
+    auto eng = get_test_engine();
+    auto strm = make_stream(eng);
+    using dt = memory::data_type;
+    using tag = memory::format_tag;
+    for (int bits : {2, 3}) {
+        for (auto dims : {memory::dims {2, 2}, memory::dims {77, 123}}) {
+            for (auto packed_tag : {tag::ab, tag::ba}) {
+                memory::desc plain(dims, dt::f32, tag::ab);
+                memory::desc packed(
+                        dims, bits == 2 ? dt::u2 : dt::u3, packed_tag);
+                size_t nelems = dims[0] * dims[1];
+                std::vector<float> src(nelems), dst(nelems);
+                std::vector<uint8_t> bytes(packed.get_size());
+                memory a(plain, eng, src.data());
+                memory b(packed, eng, bytes.data());
+                memory c(plain, eng, dst.data());
+                reorder fwd(a, b), rev(b, c);
+                uint32_t rng = 0x9157u;
+                for (int repeat = 0; repeat < 32; ++repeat) {
+                    std::fill(bytes.begin(), bytes.end(), uint8_t(0xa5));
+                    for (auto &v : src) {
+                        rng = rng * 1664525u + 1013904223u;
+                        v = (rng >> 16) & ((1 << bits) - 1);
+                    }
+                    fwd.execute(strm, a, b);
+                    rev.execute(strm, b, c);
+                    strm.wait();
+                    ASSERT_EQ(src, dst) << "bits=" << bits
+                                       << " repeat=" << repeat;
+                }
+            }
+        }
+    }
+}
+
 using f32_bf16 = std::pair<float, bfloat16_t>;
 using f32_f32 = std::pair<float, float>;
 using s32_s32 = std::pair<int32_t, int32_t>;

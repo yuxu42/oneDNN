@@ -1,0 +1,25 @@
+# [FORK] Packed u2 zero points used to reach a copy-B s32 fallback load.
+--reset
+--dt=bf16:u2:bf16
+--wtag=ab,ba,any
+--attr-fpmath=bf16:true
+--attr-scales=wei:3:f32:128x1
+--attr-zero-points=wei:3:u2:128x1,wei:3:u8:128x1
+16x256:256x256
+1x256:256x256
+
+--reset
+--dt=bf16:u2:f32
+--wtag=ab,ba,any
+--attr-fpmath=bf16:true
+--attr-scales=wei:per_oc:f32
+--attr-zero-points=wei:per_oc:u2,wei:per_oc:u8
+16x128:128x256
+
+--reset
+--dt=f32:u2:f32
+--wtag=ab,ba,any
+--attr-fpmath=strict:true
+--attr-scales=wei:per_oc:f32
+--attr-zero-points=wei:per_oc:u2,wei:per_oc:u8
+16x128:128x256

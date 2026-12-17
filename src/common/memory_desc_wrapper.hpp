@@ -19,6 +19,7 @@
 #define COMMON_MEMORY_DESC_WRAPPER_HPP
 
 #include <assert.h>
+#include <limits>
 
 #include "c_types_map.hpp"
 #include "nstl.hpp"
@@ -529,6 +530,41 @@ struct memory_desc_wrapper {
         if (has_runtime_dims_or_strides()) return false;
         return types::elements_to_bytes(data_type(), nelems(with_padding))
                 == size(0, /* include_additional_size = */ false);
+    }
+
+    // [FORK] Exact element-stride density for unpadded plain tensors. Unlike
+    // is_dense(), this cannot mistake gaps for density after sub-byte storage
+    // sizes are rounded to a whole byte / three-byte unit. Unit axes impose
+    // no stride requirement; non-unit axes must exactly tile physical memory.
+    bool is_plain_dense(const dim_t *strides_override = nullptr) const {
+        if (!is_blocking_desc() || blocking_desc().inner_nblks != 0
+                || has_runtime_dims_or_strides())
+            return false;
+        int order[DNNL_MAX_NDIMS] {};
+        int count = 0;
+        const dim_t *strides = strides_override ? strides_override
+                                               : blocking_desc().strides;
+        for (int d = 0; d < ndims(); ++d) {
+            if (dims()[d] != padded_dims()[d] || dims()[d] <= 0
+                    || is_runtime_value(strides[d]))
+                return false;
+            if (dims()[d] == 1) continue;
+            int j = count++;
+            while (j > 0 && strides[order[j - 1]] > strides[d]) {
+                order[j] = order[j - 1];
+                --j;
+            }
+            order[j] = d;
+        }
+        dim_t expected = 1;
+        for (int j = 0; j < count; ++j) {
+            const int d = order[j];
+            if (strides[d] != expected) return false;
+            if (expected > std::numeric_limits<dim_t>::max() / dims()[d])
+                return false;
+            expected *= dims()[d];
+        }
+        return true;
     }
 
     /** returns true if format is set to `any` */
