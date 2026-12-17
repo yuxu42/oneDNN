@@ -2248,7 +2248,7 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
     {
         const auto user_wei_dt = bgmmc.wei_dt;
         const bool unpack_u2_u3 = one_of(user_wei_dt, u2, u3)
-                && one_of(bgmmc.src_dt, bf16, f16, f32);
+                && one_of(bgmmc.src_dt, bf16, f16, f32, s8, u8);
         const bool unpack_f4
                 = user_wei_dt == f4_e2m1 && one_of(bgmmc.src_dt, bf16, f16);
         if (unpack_u2_u3 || unpack_f4) {
@@ -2355,6 +2355,22 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
     bgmmc.is_int4_weights = one_of(bgmmc.wei_dt, data_type::s4, data_type::u4);
     bgmmc.with_int8_grouped_quantization
             = bm_conf_utils.with_int8_grouped_quantization();
+
+    // [FORK] The grouped driver offsets quantization planes by a full
+    // flattened batch index. Do not extend the new INT8-source surrogate path
+    // to partial batch masks, which need additional broadcast indexing.
+    if (bgmmc.with_int8_grouped_quantization
+            && one_of(bgmmc.wei_unpack_src_dt, u2, u3)) {
+        const int batch_mask = (1 << (bgmmc.ndims - 2)) - 1;
+        for (const int arg : {DNNL_ARG_SRC, DNNL_ARG_WEIGHTS}) {
+            const int scale_batch = attr.scales_.get_mask(arg) & batch_mask;
+            const int zp_batch = attr.zero_points_.get_mask(arg) & batch_mask;
+            VCONDCHECK_BG(scale_batch == 0 || scale_batch == batch_mask,
+                    VERBOSE_UNSUPPORTED_SCALES_CFG);
+            VCONDCHECK_BG(zp_batch == 0 || zp_batch == batch_mask,
+                    VERBOSE_UNSUPPORTED_ZP_CFG);
+        }
+    }
 
     // Make BRGeMM compute MatMul as if it were in bfloat16, while down-convert
     // happens during copy-buffer computations
@@ -2515,7 +2531,11 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
         bgmmc.wei_zp_dt = wei_zp.get_data_type();
         bgmmc.wei_zp_k_gsize = wei_zp.get_group(0);
 
-        // Zero point and WEI should be the same data type for int8 grouped quantization.
+        // Zero point and WEI should be the same data type for int8 grouped
+        // quantization. For unpacked u2/u3 weights orig_wei_dt is the internal
+        // u8 surrogate: only u8 ZPs are accepted here. In particular, do not
+        // let packed ZPs reach the grouped compensation kernels before the
+        // later floating-source-only ZP unpack setup. Keep s32/packed fallback.
         VCONDCHECK_BG(IMPLICATION(bgmmc.with_int8_grouped_quantization,
                               bgmmc.wei_zp_dt == bgmmc.orig_wei_dt),
                 VERBOSE_UNSUPPORTED_ZP_CFG);

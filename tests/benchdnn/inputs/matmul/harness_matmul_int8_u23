@@ -1,0 +1,39 @@
+# [FORK] Pre-quantized INT8 activations with dense packed u2/u3 weights.
+# Matching internal u8 weight ZPs only; s32/packed ZPs retain fallback.
+--reset
+--dt=s8:u2:f32,s8:u3:f32,u8:u2:f32,u8:u3:f32
+--wtag=ab,ba,any
+--attr-scales=src:3:f32:1x32+wei:3:f32:128x1,src:3:f32:1x64+wei:3:f32:128x1,src:3:f32:1x128+wei:3:f32:128x1
+--attr-zero-points=wei:common:1:u8,wei:per_oc:u8,wei:3:u8:128x1
+1x128:128x2
+1x128:128x17
+1x128:128x90
+1x128:128x123
+1x128:128x256
+16x256:256x2
+16x256:256x17
+16x256:256x90
+16x256:256x123
+16x256:256x256
+128x640:640x2
+128x640:640x17
+128x640:640x90
+128x640:640x123
+128x640:640x256
+--reset
+--dt=s8:u2:f32,s8:u3:f32,u8:u2:f32,u8:u3:f32
+--wtag=abc,acb,any
+--attr-scales=src:6:f32:1x32+wei:6:f32:128x1,src:6:f32:1x64+wei:6:f32:128x1,src:6:f32:1x128+wei:6:f32:128x1
+--attr-zero-points=wei:common:1:u8,wei:4:u8,wei:6:u8:128x1
+2x1x128:2x128x2
+2x16x256:2x256x17
+2x128x640:2x640x123
+--reset
+# Full batch quantization masks; partial batch masks remain unsupported when
+# existing grouped-kernel indexing cannot implement the broadcast.
+--dt=s8:u2:f32,s8:u3:f32,u8:u2:f32,u8:u3:f32
+--wtag=abc
+--attr-scales=src:7:f32:1x64+wei:7:f32:128x1
+--attr-zero-points=wei:7:u8:128x1
+2x16x256:2x256x90
+2x1x640:2x640x256

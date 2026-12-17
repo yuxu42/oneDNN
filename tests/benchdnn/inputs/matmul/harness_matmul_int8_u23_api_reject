@@ -1,0 +1,8 @@
+# [FORK] Explicit public API negative audit; expected invalid_arguments.
+# Run separately; this is NOT a passing correctness batch.
+--reset
+--dt=s8:u2:f32,s8:u3:f32
+--wtag=ab
+--attr-scales=src:3:f32:1x64+wei:3:f32:128x1
+--attr-zero-points=wei:3:u3:128x1
+16x256:256x17
