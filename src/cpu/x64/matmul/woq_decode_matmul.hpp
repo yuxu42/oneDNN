@@ -30,6 +30,7 @@ struct woq_decode_matmul_t : public primitive_t {
         status_t init(const engine_t *engine);
         dim_t M = 0, N = 0, K = 0, group_k = 0;
         bool grouped_math = false;
+        bool fma_math = false;
     };
     woq_decode_matmul_t(const pd_t *p) : primitive_t(p) {}
     status_t init(engine_t *engine) override {

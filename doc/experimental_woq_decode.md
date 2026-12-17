@@ -2,9 +2,9 @@
 
 This is an **opt-in implementation prototype, not a decode performance fix**.
 Set `ONEDNN_EXPERIMENTAL_WOQ_DECODE=1` for per-weight BF16-rounded decompression,
-or `=2` for grouped-algebra decompression, before creating a primitive descriptor
-for development/testing. Normal dispatch is unchanged when the variable is
-absent or differs from `1`/`2`. This variable is experimental and not a stable API.
+`=2` for grouped-DPBF16 algebra, or `=3` for grouped-FP32-FMA algebra, before
+creating a primitive descriptor for development/testing. Normal dispatch is
+unchanged when the variable is absent or differs from `1`/`2`/`3`. This variable is experimental and not a stable API.
 
 The `woq_decode:avx512_core_bf16` primitive retains compressed weights throughout
 execution, decompresses only register-sized blocks, rounds weights to BF16, and
@@ -21,7 +21,15 @@ blocks; their FP32 scratch is only `M*K/group_k` elements (32 bytes for
 M1/K1024/U4group128), independent of N. This is algebraically equivalent to
 FP32 dequantization and does not reproduce per-weight BF16 rounding. The
 existing matmul reference uses FP32 dequantization; fpmath ANY permits, but does
-not require, reduced precision. Selector2 rejects stricter fpmath modes.
+not require, reduced precision. Selectors2/3 reject stricter fpmath modes.
+
+Selector3 uses FP32 FMA, expands BF16 activations with a bitshift, and converts
+integer weights to FP32 in registers (U4 LUT/U8 conversion), avoiding BF16
+weight-pair packing. It preserves existing U8 pair-packed blocked weights.
+N16 register kernels are grouped into N64 worker chunks for M1, N32 for M2..4,
+to avoid adjacent BF16 destination halves sharing cachelines across workers.
+It separately passed51 benchdnn cases,35 protected highprecision references,
+and8 nonfinite/extreme protected-buffer references. It has not yet been timed.
 
 ## Admission and fallback
 
@@ -30,8 +38,10 @@ not require, reduced precision. Selector2 rejects stricter fpmath modes.
 - BF16 source/destination, integer-to-BF16 conversion permitted by fpmath attrs.
 - Static M=1..4, K>=128 divisible by 4, N>=16.
 - Rank 2 or rank 3 with batch=1; canonical plain source/destination.
-- Canonical compressed `BA16a64b4a` / `aCB16b64c4b` weights. Any weights are
-  assigned this layout. Exact descriptor equality rejects submemory, offsets,
+- Canonical compressed `BA16a64b4a` / `aCB16b64c4b` U4 weights; selectors1/2
+  also use this packing for U8. Selector3 preserves existing U8
+  `BA16a64b2a` / `aCB16b64c2b` packing. Any weights are assigned the respective
+  layout. Exact descriptor equality rejects submemory, offsets,
   custom strides, padding of plain tensors, and additional metadata.
 - U4 weights with K-group128 FP32 scales, per-N (group N=1); K must be divisible
   by128. U8 weights with per-N FP32 scales, or matching K-group128 scales.
@@ -54,7 +64,8 @@ ONEDNN_EXPERIMENTAL_WOQ_DECODE=1 ONEDNN_VERBOSE=1 \
 ```
 
 For selector2, run `harness_woq_decode_grouped` with
-`ONEDNN_EXPERIMENTAL_WOQ_DECODE=2`. The BF16-math-only cases in the original
+`ONEDNN_EXPERIMENTAL_WOQ_DECODE=2`; for selector3, run
+`harness_woq_decode_fma` with `ONEDNN_EXPERIMENTAL_WOQ_DECODE=3`. The BF16-math-only cases in the original
 batch deliberately fall through when selector2 is requested.
 
 ## Status and next work

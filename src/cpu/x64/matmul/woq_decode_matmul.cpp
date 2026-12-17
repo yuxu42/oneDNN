@@ -45,8 +45,9 @@ status_t woq_decode_matmul_t::pd_t::init(const engine_t *engine) {
     // performance gate. Keep normal dispatch unchanged until a cost model and
     // the complete small-M performance matrix have been validated.
     const int selector = getenv_int("ONEDNN_EXPERIMENTAL_WOQ_DECODE", 0);
-    if (!utils::one_of(selector, 1, 2)) return status::unimplemented;
-    grouped_math = selector == 2;
+    if (!utils::one_of(selector, 1, 2, 3)) return status::unimplemented;
+    grouped_math = utils::one_of(selector, 2, 3);
+    fma_math = selector == 3;
     // Groupwise algebra does not reproduce per-weight BF16 rounding. Initially
     // admit only the explicitly permissive fpmath-any contract.
     if (grouped_math && attr()->fpmath_.mode_ != fpmath_mode::any)
@@ -111,7 +112,9 @@ status_t woq_decode_matmul_t::pd_t::init(const engine_t *engine) {
                     || (d == 3 && weights_md(1)->dims[0] != 1)))
         return status::unimplemented;
     const auto plain = d == 2 ? ab : abc;
-    const auto blocked = d == 2 ? BA16a64b4a : aCB16b64c4b;
+    const bool pair_packed = fma_math && weights_md()->data_type == u8;
+    const auto blocked = d == 2 ? (pair_packed ? BA16a64b2a : BA16a64b4a)
+                                : (pair_packed ? aCB16b64c2b : aCB16b64c4b);
     if (src_md()->format_kind == format_kind::any)
         CHECK(memory_desc_init_by_tag(src_md_, plain));
     if (dst_md()->format_kind == format_kind::any)
@@ -302,6 +305,98 @@ decode_grouped_block(const uint16_t *src, const uint8_t *wei,
     for (int m = 0; m < M; ++m)
         _mm512_storeu_ps(out + m * 16, total[m]);
 }
+// FP32-FMA variant follows the old immediate-decompression precision, within
+// Matmul. U8 uses the existing pair-packed B layout; no BF16 B pair packing.
+template <int M, bool u4>
+__attribute__((target("avx512f,avx512bw,avx512vl,fma"))) static void
+decode_fma_block(const uint16_t *src, const uint8_t *wei, const float *scale,
+        const int32_t *zp, const float *src_sums, float *out, dim_t N, dim_t K,
+        dim_t n, dim_t group_k, dim_t padded_k, bool use_grouped) {
+    __m512 total[M];
+#pragma GCC unroll 4
+    for (int m = 0; m < M; ++m)
+        total[m] = _mm512_setzero_ps();
+    const __mmask16 mask = (1u << std::min<dim_t>(16, N - n)) - 1;
+    constexpr int pack = u4 ? 4 : 2;
+    const dim_t block_off = (n / 64) * padded_k * 64 + (n % 64) * pack;
+    const dim_t ng = K / group_k;
+    const __m512i lut = _mm512_setr_epi32(0x00000000, 0x3f800000, 0x40000000,
+            0x40400000, 0x40800000, 0x40a00000, 0x40c00000, 0x40e00000,
+            0x41000000, 0x41100000, 0x41200000, 0x41300000, 0x41400000,
+            0x41500000, 0x41600000, 0x41700000);
+    for (dim_t g = 0; g < ng; ++g) {
+        const __m512 sc = _mm512_maskz_loadu_ps(mask, scale + g * N + n);
+        const __m512 z = zp ? _mm512_cvtepi32_ps(_mm512_maskz_loadu_epi32(
+                                      mask, zp + g * N + n))
+                            : _mm512_setzero_ps();
+        const __m512 abs_sc = _mm512_castsi512_ps(_mm512_and_si512(
+                _mm512_castps_si512(sc), _mm512_set1_epi32(0x7fffffff)));
+        const __m512 abs_z = _mm512_castsi512_ps(_mm512_and_si512(
+                _mm512_castps_si512(z), _mm512_set1_epi32(0x7fffffff)));
+        if (use_grouped
+                && ((_mm512_cmp_ps_mask(
+                             abs_sc, _mm512_set1_ps(1e6f), _CMP_NLE_UQ)
+                            | _mm512_cmp_ps_mask(
+                                    abs_z, _mm512_set1_ps(1e6f), _CMP_NLE_UQ))
+                        & mask)) {
+            decode_fma_block<M, u4>(src, wei, scale, zp, src_sums, out, N, K, n,
+                    group_k, padded_k, false);
+            return;
+        }
+        __m512 acc0[M], acc1[M];
+#pragma GCC unroll 4
+        for (int m = 0; m < M; ++m) {
+            acc0[m] = _mm512_setzero_ps();
+            acc1[m] = _mm512_setzero_ps();
+        }
+        for (dim_t k = g * group_k; k < (g + 1) * group_k; k += 4) {
+            const dim_t off = block_off + (k / 16) * 16 * 64
+                    + (k % 16 / pack) * 64 * pack;
+            const __m512i packed0 = _mm512_cvtepu16_epi32(
+                    _mm256_loadu_si256(reinterpret_cast<const __m256i *>(
+                            wei + (u4 ? off / 2 : off))));
+            const __m512i packed1 = u4
+                    ? packed0
+                    : _mm512_cvtepu16_epi32(_mm256_loadu_si256(
+                              reinterpret_cast<const __m256i *>(
+                                      wei + off + 128)));
+#pragma GCC unroll 4
+            for (int j = 0; j < 4; ++j) {
+                const __m512i q = _mm512_and_si512(
+                        _mm512_srlv_epi32((u4 || j < 2) ? packed0 : packed1,
+                                _mm512_set1_epi32(u4 ? j * 4 : (j % 2) * 8)),
+                        _mm512_set1_epi32(u4 ? 15 : 255));
+                __m512 w = u4
+                        ? _mm512_castsi512_ps(_mm512_permutexvar_epi32(q, lut))
+                        : _mm512_cvtepi32_ps(q);
+                if (!use_grouped) w = _mm512_mul_ps(_mm512_sub_ps(w, z), sc);
+#pragma GCC unroll 4
+                for (int m = 0; m < M; ++m) {
+                    const __m512 a = _mm512_castsi512_ps(_mm512_slli_epi32(
+                            _mm512_set1_epi16(src[m * K + k + j]), 16));
+                    if (j % 2)
+                        acc1[m] = _mm512_fmadd_ps(a, w, acc1[m]);
+                    else
+                        acc0[m] = _mm512_fmadd_ps(a, w, acc0[m]);
+                }
+            }
+        }
+#pragma GCC unroll 4
+        for (int m = 0; m < M; ++m) {
+            __m512 sum = _mm512_add_ps(acc0[m], acc1[m]);
+            if (use_grouped)
+                sum = _mm512_mul_ps(
+                        _mm512_sub_ps(sum,
+                                _mm512_mul_ps(z,
+                                        _mm512_set1_ps(src_sums[m * ng + g]))),
+                        sc);
+            total[m] = _mm512_add_ps(total[m], sum);
+        }
+    }
+#pragma GCC unroll 4
+    for (int m = 0; m < M; ++m)
+        _mm512_storeu_ps(out + m * 16, total[m]);
+}
 #endif
 status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
 #if DNNL_WOQ_DECODE_INTRINSICS
@@ -336,11 +431,21 @@ status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
                 src_sums[m * ng + g] = sum;
             }
     }
-    parallel_nd(utils::div_up(p->N, dim_t(16)), [&](dim_t nb) {
-        float out[4 * 16];
-        const dim_t padded_k = p->weights_md()->padded_dims[p->ndims() - 2];
+    const dim_t n_chunk = p->fma_math ? (p->M == 1 ? 64 : 32) : 16;
+    parallel_nd(utils::div_up(p->N, n_chunk), [&](dim_t nc) {
+        // Keep adjacent BF16 destination halves on the same worker. The
+        // register kernel remains N16, avoiding spills for M2..4.
+        for (dim_t nb = nc * n_chunk / 16;
+                nb < std::min((nc + 1) * n_chunk / 16,
+                        utils::div_up(p->N, dim_t(16)));
+                ++nb) {
+            float out[4 * 16];
+            const dim_t padded_k = p->weights_md()->padded_dims[p->ndims() - 2];
 #define DECODE_TYPE(M, U4) \
-    if (use_grouped) \
+    if (p->fma_math) \
+        decode_fma_block<M, U4>(src, wei, scale, zp, src_sums, out, p->N, \
+                p->K, nb * 16, p->group_k, padded_k, use_grouped); \
+    else if (use_grouped) \
         decode_grouped_block<M, U4>(src, wei, scale, zp, src_sums, out, p->N, \
                 p->K, nb * 16, p->group_k, padded_k); \
     else \
@@ -354,27 +459,28 @@ status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
             DECODE_TYPE(M, false); \
         } \
         break
-        switch (p->M) {
-            DECODE_CASE(1);
-            DECODE_CASE(2);
-            DECODE_CASE(3);
-            DECODE_CASE(4);
-        }
+            switch (p->M) {
+                DECODE_CASE(1);
+                DECODE_CASE(2);
+                DECODE_CASE(3);
+                DECODE_CASE(4);
+            }
 #undef DECODE_CASE
 #undef DECODE_TYPE
-        for (dim_t m = 0; m < p->M; ++m) {
-            for (dim_t l = 0; l < 16 && nb * 16 + l < p->N; ++l) {
-                const dim_t n = nb * 16 + l, off = m * p->N + n;
-                float v = out[m * 16 + l];
-                if (bias)
-                    v += io::load_float_value(
-                            p->weights_md(1)->data_type, bias, n);
-                ref_post_ops_t::args_t args;
-                args.ctx = &ctx;
-                args.l_offset = off;
-                args.dst_md = p->dst_md();
-                post_ops_->execute(v, args);
-                dst[off] = v;
+            for (dim_t m = 0; m < p->M; ++m) {
+                for (dim_t l = 0; l < 16 && nb * 16 + l < p->N; ++l) {
+                    const dim_t n = nb * 16 + l, off = m * p->N + n;
+                    float v = out[m * 16 + l];
+                    if (bias)
+                        v += io::load_float_value(
+                                p->weights_md(1)->data_type, bias, n);
+                    ref_post_ops_t::args_t args;
+                    args.ctx = &ctx;
+                    args.l_offset = off;
+                    args.dst_md = p->dst_md();
+                    post_ops_->execute(v, args);
+                    dst[off] = v;
+                }
             }
         }
     });
