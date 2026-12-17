@@ -219,9 +219,18 @@ status_t ref_reorder_t::execute(const exec_ctx_t &ctx) const {
     utils::array_copy(group_dims, output_d.dims(), ndims);
     group_dims[innermost_dim]
             = utils::div_up(innermost_dim_size, elems_in_bytes);
+    // [FORK] Arbitrary-N dense u2/u3 rows can share a packed storage unit.
+    // Own units globally in PHYSICAL element order, not independently per
+    // row. This also covers transposed/permuted dense destinations.
+    const bool dense_bitstream = utils::one_of(dst_dt, data_type::u2,
+                                         data_type::u3)
+            && output_d.is_plain_dense() && output_d.offset0() == 0;
     dim_t n_groups = 1;
-    for (int d = 0; d < ndims; d++)
-        n_groups *= group_dims[d];
+    if (dense_bitstream)
+        n_groups = utils::div_up(output_d.nelems(), elems_in_bytes);
+    else
+        for (int d = 0; d < ndims; d++)
+            n_groups *= group_dims[d];
 
     parallel(0, [=](const int ithr, const int nthr) {
         dim_t start {0}, end {0};
@@ -229,15 +238,25 @@ status_t ref_reorder_t::execute(const exec_ctx_t &ctx) const {
 
         for (dim_t g = start; g < end; g++) {
             dims_t idx {};
-            utils::l_dims_by_l_offset(idx, g, group_dims, ndims);
-            const dim_t pack_base = idx[innermost_dim] * elems_in_bytes;
+            if (!dense_bitstream)
+                utils::l_dims_by_l_offset(idx, g, group_dims, ndims);
+            const dim_t pack_base = dense_bitstream ? g * elems_in_bytes
+                    : idx[innermost_dim] * elems_in_bytes;
 
             for (int k = 0; k < elems_in_bytes; k++) {
                 const dim_t pack_pos = pack_base + k;
                 // A storage unit at the tensor tail may reach into the padded
                 // area; those nibbles are already handled by zero padding.
-                if (pack_pos >= innermost_dim_size) break;
-                idx[innermost_dim] = pack_pos;
+                if (dense_bitstream) {
+                    if (pack_pos >= output_d.nelems()) break;
+                    const auto &strides = output_d.blocking_desc().strides;
+                    for (int d = 0; d < ndims; ++d)
+                        idx[d] = output_d.dims()[d] == 1 ? 0
+                                : (pack_pos / strides[d]) % output_d.dims()[d];
+                } else {
+                    if (pack_pos >= innermost_dim_size) break;
+                    idx[innermost_dim] = pack_pos;
+                }
 
                 float src_scale = 1.f;
                 if (with_src_scales) {

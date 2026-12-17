@@ -1,0 +1,18 @@
+# [FORK] Partial 4D packed-ZP batch masks must use safe reference fallback.
+# No/full batch masks retain the byte-unpacked optimized path.
+--reset
+--dt=bf16:u2:f32,bf16:u3:f32
+--wtag=abcd
+--attr-fpmath=bf16:true
+--attr-scales=wei:8:f32
+--attr-zero-points=wei:8:u2,wei:9:u2,wei:10:u2,wei:11:u2
+2x3x16x77:2x3x77x8
+
+# Exact independent-review reproducer: formerly FAILED 1040/1632 at HEAD9bd3dc3dc4.
+--reset
+--dt=f32:u2:f32
+--wtag=abcd
+--attr-fpmath=strict:true
+--attr-scales=wei:per_oc:f32
+--attr-zero-points=wei:8:u2,wei:9:u2,wei:10:u2,wei:11:u2
+2x3x16x128:2x3x128x17

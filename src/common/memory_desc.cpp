@@ -261,7 +261,8 @@ status_t memory_desc_strides_check(
             const memory_desc_wrapper mdw(&md);
             const bool dense_bitstream = blk.inner_nblks == 0
                     && utils::one_of(md.data_type, data_type::u2, data_type::u3)
-                    && mdw.is_dense() && mdw.nelems() == mdw.nelems(true)
+                    && mdw.is_plain_dense(strides)
+                    && mdw.nelems() == mdw.nelems(true)
                     && mdw.offset0() == 0;
             VCONDCHECK(common, create, check, memory,
                     IMPLICATION(strides[d] > 1 && !legacy_subbyte
