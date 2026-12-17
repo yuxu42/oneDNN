@@ -66,6 +66,16 @@ void jit_avx2_1x1_convolution_fwd_t::execute_forward(
     // TODO (Roma): remove this restriction
     assert(jcp.stride_w == 1 && jcp.stride_h == 1);
 
+    if (pd()->jcp_dw_ && pd()->jcp_dw_->with_bias
+            && pd()->jcp_dw_->oc != pd()->jcp_dw_->oc_without_padding) {
+        memory_tracking::grantor_t dw_scratchpad(scratchpad, prefix_fusion);
+        auto padded = dw_scratchpad.get<data_t>(key_conv_padded_bias);
+        utils::array_copy(padded, bias_dw, pd()->jcp_dw_->oc_without_padding);
+        utils::array_set(padded + pd()->jcp_dw_->oc_without_padding, 0.f,
+                pd()->jcp_dw_->oc - pd()->jcp_dw_->oc_without_padding);
+        bias_dw = padded;
+    }
+
     if (pd()->wants_padded_bias()) {
         auto padded_bias = scratchpad.get<data_t>(key_conv_padded_bias);
         utils::array_copy(padded_bias, bias, jcp.oc_without_padding);
@@ -294,15 +304,17 @@ void jit_avx2_1x1_convolution_fwd_t::execute_forward_thr(const int ithr,
 
             par_conv_dw.filt
                     = &weights_dw[dw_weights_d.blk_off(ch, 0, 0, kh, kw)];
-            if (bias)
+            if (jcp_dw->with_bias)
                 par_conv_dw.bias
                         = &bias_dw[dw_bias_d.blk_off(ch * jcp_dw->ch_block)];
 
             par_conv_dw.kh_padding = nstl::max<dim_t>(0, kh_padding);
 
-            par_conv_dw.load_work
-                    = (nstl::min<dim_t>(ch + ch_num, jcp_dw->nb_ch) - ch)
-                    * jcp_dw->ch_block;
+            const auto channels = jcp_dw->with_binary
+                    ? jcp_dw->oc_without_padding
+                    : jcp_dw->oc;
+            par_conv_dw.load_work = nstl::min<dim_t>(ch_num * jcp_dw->ch_block,
+                    channels - ch * jcp_dw->ch_block);
 
             par_conv_dw.post_ops_binary_rhs_arg_vec
                     = post_ops_binary_rhs_arg_vec_dw;

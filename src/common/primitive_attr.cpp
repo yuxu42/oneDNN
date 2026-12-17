@@ -410,10 +410,14 @@ status_t post_ops_t::append_binarization(alg_kind_t alg,
 status_t post_ops_t::append_dw_conv(int in_h, int in_w, int ker_h, int ker_w,
         int str_h, int str_w, dnnl::impl::data_type_t in_dt) {
     if (len() == post_ops_limit) return out_of_memory;
+    if (in_h <= 0 || in_w <= 0 || ker_h <= 0 || ker_w <= 0 || str_h <= 0
+            || str_w <= 0 || in_dt == data_type::undef)
+        return invalid_arguments;
 
     entry_.emplace_back();
     auto &e = entry_.back();
     e.kind = primitive_kind::convolution;
+    e.is_legacy_dw = true;
     e.depthwise_conv_old.in_h = in_h;
     e.depthwise_conv_old.in_w = in_w;
     e.depthwise_conv_old.ker_h = ker_h;
@@ -1060,6 +1064,7 @@ status_t dnnl_post_ops_get_params_dw(const post_ops_t *post_ops, int index,
     CHECK(simple_get_params_check(
             post_ops, index, primitive_kind::convolution));
 
+    if (post_ops->entry_[index].is_legacy_dw) return invalid_arguments;
     const auto &d = post_ops->entry_[index].depthwise_conv;
     if (wei_dt) *wei_dt = d.wei_dt;
     if (bias_dt) *bias_dt = d.bias_dt;

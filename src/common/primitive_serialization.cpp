@@ -186,6 +186,15 @@ void serialize(serialization_stream_t &sstream, const post_ops_t &post_ops) {
                 sstream.append(entry.sum.dt);
                 break;
             case primitive_kind::convolution:
+                sstream.append(entry.is_legacy_dw);
+                if (entry.is_legacy_dw) {
+                    const auto &d = entry.depthwise_conv_old;
+                    for (auto v : {d.in_h, d.in_w, d.ker_h, d.ker_w, d.str_h,
+                                 d.str_w})
+                        sstream.append(v);
+                    sstream.append(d.in_dt);
+                    break;
+                }
                 sstream.append(entry.depthwise_conv.kernel);
                 sstream.append(entry.depthwise_conv.stride);
                 sstream.append(entry.depthwise_conv.padding);

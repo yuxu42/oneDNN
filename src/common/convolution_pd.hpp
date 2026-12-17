@@ -398,7 +398,10 @@ protected:
         const auto &po = attr_.post_ops_;
         int conv = po.find(primitive_kind::convolution);
         if (conv == -1) return 0;
-        return 2;
+        const auto &entry = po.entry_[conv];
+        return 1
+                + (entry.is_legacy_dw
+                        || entry.depthwise_conv.bias_dt != data_type::undef);
     }
 };
 // NOLINTEND(google-default-arguments)

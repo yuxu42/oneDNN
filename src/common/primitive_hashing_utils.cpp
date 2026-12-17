@@ -45,6 +45,15 @@ size_t get_post_op_hash(size_t seed, const post_ops_t &post_ops) {
                 seed = hash_combine(seed, static_cast<size_t>(entry.sum.dt));
                 break;
             case primitive_kind::convolution:
+                seed = hash_combine(seed, entry.is_legacy_dw);
+                if (entry.is_legacy_dw) {
+                    const auto &d = entry.depthwise_conv_old;
+                    for (auto v : {d.in_h, d.in_w, d.ker_h, d.ker_w, d.str_h,
+                                 d.str_w})
+                        seed = hash_combine(seed, v);
+                    seed = hash_combine(seed, static_cast<size_t>(d.in_dt));
+                    break;
+                }
                 seed = hash_combine(
                         seed, static_cast<size_t>(entry.depthwise_conv.stride));
                 seed = hash_combine(
