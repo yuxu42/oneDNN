@@ -287,7 +287,14 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
             ? CTX_IN_MEM(const float *,
                       DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS)
             : nullptr;
+    // Non-VNNI vpmaddubsw saturates a pair of full-range u8*s8
+    // products. Both low seven bits and the high bit (0 or 128) have
+    // pair sums in [-32768, 32767], so two integer GEMMs are exact.
+    const bool split_legacy
+            = legacy && platform::s8s8_weights_scale_factor() != 1.f;
     std::vector<uint8_t> legacy_col;
+    std::vector<uint8_t> legacy_col_hi;
+    std::vector<int32_t> legacy_acc_hi;
     std::vector<int64_t> centered_sum;
     std::vector<float> legacy_comp;
     std::vector<int64_t> border_comp;
@@ -296,6 +303,10 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
     if (legacy) {
         legacy_col.resize(jcp.ks * jcp.ic * jcp.oh_block * jcp.ow_block);
         legacy_comp.resize(jcp.oc * jcp.oh_block * jcp.ow_block);
+    }
+    if (split_legacy) {
+        legacy_col_hi.resize(legacy_col.size());
+        legacy_acc_hi.resize(legacy_comp.size());
     }
     if (with_input_zp) {
         legacy_offset.resize(jcp.oc);
@@ -424,6 +435,12 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
             const float onef = 1.f, zerof = 0.f;
             const char *__restrict src_od
                     = src + od * jcp.oh * jcp.ow * jcp.ngroups * jcp.ic;
+            if (split_legacy) {
+                for (dim_t off = 0; off < K * N; ++off) {
+                    legacy_col_hi[off] = legacy_col[off] & 0x80;
+                    legacy_col[off] &= 0x7f;
+                }
+            }
             st = gemm_s8u8s32("N", BT,
                     (jcp.signed_input || with_input_zp) ? "C" : "F", &M, &N, &K,
                     &onef, wei, &LDA, &off_a,
@@ -433,6 +450,19 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
                     (jcp.signed_input || with_input_zp) ? wei_comp : &off_c);
 
             if (st != status::success) return st;
+            if (split_legacy) {
+                // Apply signed/source compensation only in the first GEMM.
+                // beta=1 can round an intermediate C through f32: instead
+                // merge separate s32 accumulators modulo 2^32 before pp.
+                st = gemm_s8u8s32("N", BT, "F", &M, &N, &K, &onef, wei, &LDA,
+                        &off_a, legacy_col_hi.data(), &LDB, &off_b, &zerof,
+                        legacy_acc_hi.data(), &M, &off_c);
+                if (st != status::success) return st;
+                for (dim_t off = 0; off < M * N; ++off)
+                    acc[off] = static_cast<int32_t>(
+                            static_cast<uint32_t>(acc[off])
+                            + static_cast<uint32_t>(legacy_acc_hi[off]));
+            }
 
             if (legacy) {
                 for (dim_t os = 0; os < N; ++os)

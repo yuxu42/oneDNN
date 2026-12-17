@@ -34,9 +34,13 @@ using namespace dnnl;
 using dt = memory::data_type;
 using tag = memory::format_tag;
 
+// Keep the original even-weight matrix, and expose identical odd/full-range
+// matrices without changing the exact mathematical reference or attributes.
+static int weight_pattern = 0;
+
 static void run_case(int spatial, bool signed_src, int mode, bool common,
         int groups, bool pointwise, bool postops, int comp_delta, dt dst_type,
-        int zp_value = -1) {
+        int zp_value = -1, bool neutral = false) {
     engine eng(engine::kind::cpu, 0);
     stream strm(eng);
     const int mb = 2, ic = 5, oc = 7;
@@ -131,10 +135,19 @@ static void run_case(int spatial, bool signed_src, int mode, bool common,
     // Plain OI-spatial logical order, then reorder to the selected GEMM layout.
     std::vector<int8_t> weights(groups * oc * ic * kd * kh * kw);
     for (size_t i = 0; i < weights.size(); ++i)
-        weights[i] = (int(i % 9) - 4) * 2;
+        weights[i] = weight_pattern == 2 ? (i % 4 < 2 ? 127 : -128)
+                : weight_pattern == 1    ? int(i % 9) - 4
+                                         : (int(i % 9) - 4) * 2;
+    if (weight_pattern == 2)
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = signed_src ? static_cast<uint8_t>(i % 4 < 2 ? 127 : -128)
+                                : (i % 4 < 2 ? 255 : 128);
     std::vector<uint8_t> izp(common ? 1 : groups * ic);
     for (size_t i = 0; i < izp.size(); ++i)
         izp[i] = zp_value < 0 ? 3 + i % 7 : zp_value;
+    if (neutral)
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = izp[common ? 0 : i % (groups * ic)];
     std::vector<float> wzp(common ? 1 : groups * oc);
     for (size_t i = 0; i < wzp.size(); ++i)
         wzp[i] = float(int(i % 5) - 2) + 0.5f;
@@ -274,6 +287,7 @@ static void run_case(int spatial, bool signed_src, int mode, bool common,
               << " groups=" << groups << " pointwise=" << pointwise
               << " postops=" << postops << " comp_delta=" << comp_delta
               << " zp_value=" << zp_value << " dst_type=" << int(dst_type)
+              << " weights=" << weight_pattern << " neutral=" << neutral
               << " max_error=" << max_error << " impl=" << impl << '\n';
 }
 
@@ -382,7 +396,97 @@ static void precision_cases() {
                  "exactly\n";
 }
 
-int main() {
+static void cancellation_cases() {
+    engine eng(engine::kind::cpu, 0);
+    stream strm(eng);
+    // Each partial GEMM is beyond f32's integer precision; cancellation
+    // must happen before conversion. Odd K also exercises the reduction tail.
+    const int k = 2049;
+    for (bool signed_src : {false, true})
+        for (dt dst_type : {dt::f32, dt::s32, dt::s8, dt::u8}) {
+            auto smd = memory::desc(
+                    {1, k, 1}, signed_src ? dt::s8 : dt::u8, tag::nwc);
+            auto wmd = memory::desc({1, k, 1}, dt::s8, tag::any);
+            auto dmd = memory::desc({1, 1, 1}, dst_type, tag::nwc);
+            primitive_attr attr;
+            attr.set_input_zero_points(1, 0);
+            attr.set_output_compensations(1, 0);
+            convolution_forward::primitive_desc pd(eng,
+                    prop_kind::forward_inference, algorithm::convolution_direct,
+                    smd, wmd, dmd, {1}, {0}, {0}, {0}, attr);
+            const std::string impl = pd.impl_info_str();
+            if (impl.find("gemm") == std::string::npos
+                    || impl.find("jit") == std::string::npos)
+                throw std::runtime_error("not optimized GEMM: " + impl);
+            std::vector<uint8_t> source(k, signed_src ? 127 : 255);
+            std::vector<int8_t> weight(k, 127);
+            uint8_t izp = signed_src ? 127 : 255;
+            int32_t comp = -k * int(izp) * 127 + 11;
+            int32_t storage = 0;
+            memory src_mem(smd, eng, source.data()),
+                    dst_mem(dmd, eng, &storage);
+            memory weights(pd.weights_desc(), eng);
+            memory plain(memory::desc({1, k, 1}, dt::s8, tag::oiw), eng,
+                    weight.data());
+            reorder(plain, weights).execute(strm, plain, weights);
+            strm.wait();
+            convolution_forward(pd).execute(strm,
+                    {{DNNL_ARG_SRC, src_mem}, {DNNL_ARG_WEIGHTS, weights},
+                            {DNNL_ARG_DST, dst_mem},
+                            {DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC,
+                                    memory(memory::desc({1}, dt::u8, tag::x),
+                                            eng, &izp)},
+                            {DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST,
+                                    memory(memory::desc({1}, dt::s32, tag::x),
+                                            eng, &comp)}});
+            strm.wait();
+            float got = dst_type == dt::f32
+                    ? *reinterpret_cast<float *>(&storage)
+                    : dst_type == dt::s32 ? storage
+                    : dst_type == dt::s8
+                    ? *reinterpret_cast<int8_t *>(&storage)
+                    : *reinterpret_cast<uint8_t *>(&storage);
+            if (!std::isfinite(got) || got != 11.f)
+                throw std::runtime_error("2^24 cancellation error="
+                        + std::to_string(got - 11.f));
+            std::cout << "CANCELLATION signed=" << signed_src
+                      << " dst_type=" << int(dst_type) << " got=" << got
+                      << " impl=" << impl << '\n';
+        }
+}
+
+static void packed_descriptor_case() {
+    engine eng(engine::kind::cpu, 0);
+    auto smd = memory::desc({1, 5, 3}, dt::s8, tag::nwc);
+    auto wmd = memory::desc({7, 5, 1}, dt::s8, tag::any);
+    auto dmd = memory::desc({1, 7, 3}, dt::f32, tag::nwc);
+    convolution_forward::primitive_desc upstream(eng,
+            prop_kind::forward_inference, algorithm::convolution_direct, smd,
+            wmd, dmd, {1}, {0}, {0}, {0}, primitive_attr());
+    while (std::string(upstream.impl_info_str()).find("gemm")
+            == std::string::npos)
+        if (!upstream.next_impl())
+            throw std::runtime_error("missing upstream GEMM descriptor");
+    primitive_attr attr;
+    attr.set_input_zero_points(5, 2);
+    attr.set_output_compensations(7, 2);
+    convolution_forward::primitive_desc legacy(eng,
+            prop_kind::forward_inference, algorithm::convolution_direct, smd,
+            wmd, dmd, {1}, {0}, {0}, {0}, attr);
+    if (upstream.weights_desc() != legacy.weights_desc()) {
+        convolution_forward::primitive_desc incompatible(eng,
+                prop_kind::forward_inference, algorithm::convolution_direct,
+                smd, upstream.weights_desc(), dmd, {1}, {0}, {0}, {0}, attr,
+                true);
+        if (incompatible.get(true))
+            throw std::runtime_error("already half-scaled weights accepted");
+        std::cout << "PACKED half-scaled upstream weights rejected\n";
+    } else {
+        std::cout << "PACKED upstream weights already unscaled\n";
+    }
+}
+
+int main(int argc, char **argv) {
 #if DNNL_CPU_RUNTIME == DNNL_RUNTIME_TBB
     tbb::global_control limit(tbb::global_control::max_allowed_parallelism, 4);
 #elif DNNL_CPU_RUNTIME == DNNL_RUNTIME_THREADPOOL
@@ -390,6 +494,13 @@ int main() {
         return 1;
 #endif
     try {
+        if (argc == 2 && std::string(argv[1]) == "--odd")
+            weight_pattern = 1;
+        else if (argc == 2 && std::string(argv[1]) == "--fullrange")
+            weight_pattern = 2;
+        else if (argc != 1)
+            throw std::runtime_error(
+                    "usage: test_legacy_conv_zp [--odd|--fullrange]");
         int count = 0;
         for (int spatial : {1, 2, 3})
             for (bool signed_src : {false, true})
@@ -419,9 +530,28 @@ int main() {
                                             dst_type, zp_value);
                                     ++count;
                                 }
+        std::cout << "SUMMARY " << count
+                  << " cases passed exactly weights=" << weight_pattern << '\n';
+        // Neutral source, including fully padded output points, must honor
+        // the caller's +11 for odd and full-range weights, in both API modes.
+        int neutral_count = 0;
+        for (int pattern : {1, 2}) {
+            weight_pattern = pattern;
+            for (bool signed_src : {false, true})
+                for (int spatial : {1, 2, 3})
+                    for (int mode : {1, 3})
+                        for (dt dst_type : {dt::f32, dt::s32, dt::s8, dt::u8}) {
+                            run_case(spatial, signed_src, mode, false, 2, false,
+                                    false, 11, dst_type, signed_src ? 127 : 255,
+                                    true);
+                            ++neutral_count;
+                        }
+        }
+        std::cout << "NEUTRAL " << neutral_count << " cases passed exactly\n";
         negative_cases();
         precision_cases();
-        std::cout << "SUMMARY " << count << " cases passed exactly\n";
+        cancellation_cases();
+        packed_descriptor_case();
         return 0;
     } catch (const dnnl::error &e) {
         std::cerr << "DNNL ERROR status=" << e.status << " " << e.what()

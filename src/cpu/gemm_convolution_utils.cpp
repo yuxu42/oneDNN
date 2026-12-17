@@ -1108,8 +1108,12 @@ status_t init_conf(conv_gemm_conf_t &jcp,
                     | memory_extra_flags::scale_adjust;
             want_wei_md.extra.compensation_mask
                     = (1 << 0) + (with_groups ? (1 << 1) : 0);
+            // Legacy compensation is supplied for the original integer
+            // weights. Halving/rounding odd weights changes that contract.
+            const bool legacy = !attr.input_zero_points_.has_default_values()
+                    || !attr.weights_zero_points_.has_default_values();
             want_wei_md.extra.scale_adjust
-                    = platform::s8s8_weights_scale_factor();
+                    = legacy ? 1.f : platform::s8s8_weights_scale_factor();
         }
 
         if (jcp.zp.src_exists) set_zp_src_comp_flags(want_wei_md, with_groups);
