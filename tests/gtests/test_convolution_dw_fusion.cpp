@@ -318,7 +318,9 @@ TEST(convolution_dw_fusion, legacy_modern_attribute_identity) {
             dnnl_invalid_arguments);
 }
 TEST(convolution_dw_fusion, avx2_legacy_prelu_channel_tails) {
-    if (dnnl_get_effective_cpu_isa() != dnnl_cpu_isa_avx2) GTEST_SKIP();
+    ASSERT_EQ(dnnl_get_effective_cpu_isa(), dnnl_cpu_isa_avx2)
+            << "Run this ISA-specific binary under Haswell SDE or with the "
+               "AVX2 cap used by its CTest registration.";
     ASSERT_NO_THROW(run_fusion());
 }
 #endif
