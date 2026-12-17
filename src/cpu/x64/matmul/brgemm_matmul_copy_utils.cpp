@@ -2567,7 +2567,15 @@ protected:
                 = one_of(conf_->wei_dt, data_type::bf16, data_type::f16);
 
         switch (dt) {
-            case data_type::s32: vmovdqu32(vmm_in, op); break;
+            case data_type::s32:
+                // AVX2 unmasked low YMM registers require a VEX bitwise move.
+                // Keep EVEX for ZMM, mask-capable ISAs, and extended destinations.
+                if (vmm_in.isYMM() && !isa_has_masks(conf_->isa)
+                        && vmm_in.getIdx() < 16)
+                    uni_vmovups(vmm_in, op);
+                else
+                    vmovdqu32(vmm_in, op);
+                break;
             case data_type::f32: {
                 if (conf_->transposed_B)
                     vmovdqu8(vmm_in, op);
