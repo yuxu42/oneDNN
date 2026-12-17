@@ -65,3 +65,33 @@
 --dt=bf16:u8:bf16 --attr-scales=wei:4:f32 --attr-zero-points=wei:4:s32 --attr-fpmath=any:true --wtag=aCB16b64c2b
 1x1x1024:1x1024x3584
 1x4x132:1x132x123
+
+# Wide-register masked tails, including wholly masked N vectors.
+--reset
+--dt=bf16:u4:bf16 --attr-scales=wei:3:f32:128x1 --attr-zero-points=wei:3:s32:128x1 --attr-fpmath=any:true
+1x128:128x16
+1x128:128x17
+1x128:128x31
+1x128:128x63
+1x128:128x65
+1x128:128x127
+2x128:128x16
+2x128:128x17
+2x128:128x31
+2x128:128x63
+2x128:128x65
+2x128:128x127
+--reset
+--dt=bf16:u8:bf16 --attr-scales=wei:2:f32 --attr-zero-points=wei:2:s32 --attr-fpmath=any:true
+1x128:128x16
+1x128:128x17
+1x128:128x31
+1x128:128x63
+1x128:128x65
+1x128:128x127
+2x128:128x16
+2x128:128x17
+2x128:128x31
+2x128:128x63
+2x128:128x65
+2x128:128x127

@@ -26,10 +26,13 @@ not require, reduced precision. Selectors2/3 reject stricter fpmath modes.
 Selector3 uses FP32 FMA, expands BF16 activations with a bitshift, and converts
 integer weights to FP32 in registers (U4 LUT/U8 conversion), avoiding BF16
 weight-pair packing. It preserves existing U8 pair-packed blocked weights.
-N16 register kernels are grouped into N64 worker chunks for M1, N32 for M2..4,
-to avoid adjacent BF16 destination halves sharing cachelines across workers.
-It separately passed51 benchdnn cases,35 protected highprecision references,
-and8 nonfinite/extreme protected-buffer references. Its first timing attempt was interrupted by contention before completing a
+True N64 register tiles for M1 and N32 for M2 reuse each A broadcast across
+several live N vectors inside K; M3/4 retain N16 register tiles paired in N32
+worker chunks to bound register pressure. Worker chunks also avoid adjacent
+BF16 destination halves sharing cachelines across workers.
+It separately passed75 benchdnn cases,35 protected highprecision references,
+24 protected tiny/odd-N references (N16/17/31/63/65/127), and8 nonfinite/extreme
+protected-buffer references. Assembly confirms no accumulator spills to stack. Its first timing attempt was interrupted by contention before completing a
 five-sample cell, so no accepted performance result exists yet.
 
 All selectors now convert/store BF16 output in vectors with masked tails,
