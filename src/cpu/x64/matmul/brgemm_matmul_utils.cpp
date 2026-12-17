@@ -2259,7 +2259,10 @@ status_t init_brgemm_matmul_conf(cpu_isa_t isa, brgemm_matmul_conf_t &bgmmc,
                     VERBOSE_RUNTIMEDIM_UNSUPPORTED);
             VCONDCHECK_BG(weights_d.format_kind() == format_kind::any
                             || (weights_d.is_blocking_desc()
-                                    && weights_d.is_dense()),
+                                    && weights_d.is_dense()
+                                    && weights_d.nelems()
+                                            == weights_d.nelems(true)
+                                    && weights_d.offset0() == 0),
                     VERBOSE_UNSUPPORTED_TAG);
             bgmmc.wei_unpack_src_dt = user_wei_dt;
             bgmmc.wei_unpack_nelems = weights_d.nelems();

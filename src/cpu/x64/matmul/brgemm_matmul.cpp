@@ -802,6 +802,10 @@ struct brgemm_matmul_base_t::brg_matmul_exec_ctx_t {
                     reinterpret_cast<const uint8_t *>(data_B_ptr_),
                     reinterpret_cast<uint8_t *>(unpacked),
                     bgmmc.wei_unpack_nelems);
+            // Copy-B may issue vector loads from the last logical row.
+            // Only private storage is padded: never extend the packed public
+            // descriptor or read a byte beyond its bit stream.
+            std::fill_n(unpacked + bgmmc.wei_unpack_nelems, 64, char(0));
             data_B_ptr_ = unpacked;
         }
         if (bgmmc.wei_unpack_scales_nelems > 0) {

@@ -250,15 +250,19 @@ status_t memory_desc_strides_check(
             const int dt_bits = types::data_type_bits(md.data_type);
             constexpr int bits_in_byte = 8;
             int elems_in_bytes = math::lcm(dt_bits, bits_in_byte) / dt_bits;
-            // OpenVINO fork: the int4/f4 stride sanity check is not applied to
-            // generic memory descriptors (the fork reverted it, it only stays
-            // in matmul, see `matmul_desc_init`), OV creates such descriptors
-            // with odd strides. The newer sub-byte types keep the check.
+            // [FORK] Dense u2/u3 tensors are little-endian bit streams, not
+            // byte-aligned rows. Their brgemm path unpacks the entire tensor
+            // into private byte-addressable storage before parallel copy-B.
+            // Keep public strides in elements, including arbitrary N tails.
+            // The int4/f4 checks remain in matmul_desc_init.
             const bool legacy_subbyte = utils::one_of(
                     md.data_type, data_type::s4, data_type::u4,
                     data_type::f4_e2m1);
+            const bool dense_bitstream = blk.inner_nblks == 0
+                    && utils::one_of(md.data_type, data_type::u2, data_type::u3);
             VCONDCHECK(common, create, check, memory,
-                    IMPLICATION(strides[d] > 1 && !legacy_subbyte,
+                    IMPLICATION(strides[d] > 1 && !legacy_subbyte
+                                    && !dense_bitstream,
                             strides[d] % elems_in_bytes == 0),
                     status::invalid_arguments, VERBOSE_BAD_DIM, "strides", d);
 
