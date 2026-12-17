@@ -53,7 +53,8 @@ struct ref_pp_ker_t : pp_ker_t {
             const zero_point_call_params_t &zp,
             const void *post_ops_binary_rhs_arg_vec, const void *dst_orig,
             const exec_ctx_t &ctx, const memory_desc_t &dst_md,
-            const single_gemm_conv_chunk_desc_t &chunk_desc) const override;
+            const single_gemm_conv_chunk_desc_t &chunk_desc,
+            const float *legacy_comp) const override;
 
     status_t create_kernel() override {
         if (this->jcp_.with_eltwise || this->jcp_.with_binary) {
@@ -78,7 +79,8 @@ void ref_pp_ker_t<dst_data_t>::operator()(void *void_dst, const acc_data_t *acc,
         const void * /* post_ops_binary_rhs_arg_vec */,
         const void * /* dst_orig */, const exec_ctx_t &ctx,
         const memory_desc_t &dst_md,
-        const single_gemm_conv_chunk_desc_t &chunk_desc) const {
+        const single_gemm_conv_chunk_desc_t &chunk_desc,
+        const float *legacy_comp) const {
 
     if (end <= start) return;
 
@@ -111,6 +113,8 @@ void ref_pp_ker_t<dst_data_t>::operator()(void *void_dst, const acc_data_t *acc,
             }
 
             float data = static_cast<float>(data_s32);
+
+            if (legacy_comp) data += legacy_comp[acc_off];
 
             if (jcp_.signed_input) data *= signed_scale;
 
@@ -169,13 +173,18 @@ pp_ker_t *pp_ker_t::create(
 bool post_ops_ok(const post_ops_t &post_ops, const memory_desc_wrapper *dst_d) {
 // TODO: Align x64 and non-x64 support-scopes to avoid implementation surprises.
 #if DNNL_X64
-    return x64::gemm_x8s8s32x_convolution_utils::post_ops_ok(post_ops, dst_d);
+    if (x64::gemm_x8s8s32x_convolution_utils::mayiuse_jit_pp_kernel(
+                dst_d->data_type()))
+        return x64::gemm_x8s8s32x_convolution_utils::post_ops_ok(
+                post_ops, dst_d);
+        // AVX2 still uses optimized integer GEMM. Validate the existing portable
+        // post-processing kernel instead of rejecting even an empty post-op list.
 #endif
 
     for (size_t po_index = 0; po_index < post_ops.entry_.size(); ++po_index) {
         const auto &post_op = post_ops.entry_[po_index];
 
-        bool alg_kind_ok = post_op.is_eltwise() || post_op.is_sum()
+        bool alg_kind_ok = post_op.is_eltwise() || post_op.is_sum(false)
                 || post_op.is_prelu()
                 || (post_op.is_binary()
                         && !post_op.is_binary_with_ternary_op());
@@ -203,7 +212,7 @@ bool post_ops_ok(const post_ops_t &post_ops, const memory_desc_wrapper *dst_d) {
 
             VCHECK_PO_BOOL(bcast_type != broadcasting_strategy_t::unsupported,
                     "unsupported binary post-op mask")
-        } else if (post_op.is_sum()) {
+        } else if (post_op.is_sum(false)) {
             VCHECK_PO_BOOL(
                     po_index == 0, "unsupported position for sum post-op")
         }

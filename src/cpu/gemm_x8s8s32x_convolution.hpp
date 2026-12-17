@@ -80,7 +80,10 @@ struct gemm_x8s8s32x_convolution_fwd_t : public primitive_t {
             VDISPATCH_CONV(attr()->has_default_values(skip_mask_t::scales
                                            | skip_mask_t::zero_points
                                            | skip_mask_t::post_ops
-                                           | skip_mask_t::sum_dt,
+                                           | skip_mask_t::sum_dt
+                                           | skip_mask_t::input_zero_points
+                                           | skip_mask_t::weights_zero_points
+                                           | skip_mask_t::output_compensations,
                                    dst_type),
                     VERBOSE_UNSUPPORTED_ATTR);
 
@@ -89,6 +92,27 @@ struct gemm_x8s8s32x_convolution_fwd_t : public primitive_t {
                     VERBOSE_UNSUPPORTED_POSTOP);
             CHECK(attr_scales_ok());
             CHECK(attr_zero_points_ok());
+
+            // Legacy attributes describe runtime u8/f32/s32 buffers, not the
+            // upstream s32 zero-points. The two interfaces must not alias.
+            const auto &izp = attr()->input_zero_points_;
+            const auto &wzp = attr()->weights_zero_points_;
+            const auto &comp = attr()->output_compensations_;
+            const bool legacy
+                    = !izp.has_default_values() || !wzp.has_default_values();
+            VDISPATCH_CONV(IMPLICATION(legacy,
+                                   attr()->zero_points_.has_default_values()),
+                    VERBOSE_UNSUPPORTED_ZP_CFG);
+            VDISPATCH_CONV(IMPLICATION(!izp.has_default_values(),
+                                   (izp.count_ == 1 || izp.count_ == IC())
+                                           && comp.count_ == OC()),
+                    VERBOSE_UNSUPPORTED_ZP_CFG);
+            VDISPATCH_CONV(IMPLICATION(!wzp.has_default_values(),
+                                   wzp.count_ == 1 || wzp.count_ == OC()),
+                    VERBOSE_UNSUPPORTED_ZP_CFG);
+            VDISPATCH_CONV(IMPLICATION(izp.has_default_values(),
+                                   comp.has_default_values()),
+                    VERBOSE_UNSUPPORTED_ZP_CFG);
 
             auto scratchpad = scratchpad_registry().registrar();
 

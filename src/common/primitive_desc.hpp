@@ -194,13 +194,13 @@ struct primitive_desc_t {
     virtual arg_usage_t arg_usage(int arg) const {
         using types::is_zero_md;
 
-        if ((arg & (DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC))
+        if ((arg == (DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC))
                 && !attr()->input_zero_points_.has_default_values())
             return arg_usage_t::input;
-        if ((arg & (DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS))
+        if ((arg == (DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS))
                 && !attr()->weights_zero_points_.has_default_values())
             return arg_usage_t::input;
-        if ((arg & (DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST))
+        if ((arg == (DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST))
                 && !attr()->output_compensations_.has_default_values()
                 && arg != DNNL_ARG_SCRATCHPAD)
             return arg_usage_t::input;

@@ -1,0 +1,16 @@
+# Standard upstream zero-points must keep working through optimized GEMM.
+# Legacy u8/f32 runtime buffers are exercised by scripts/test_legacy_conv_zp.cpp.
+--reset
+--impl=gemm --dir=FWD_B --dt=u8:s8:f32,s8:s8:f32,u8:s8:s32
+--attr-zero-points=src:common:3+dst:common:1
+mb2ic5oc7iw5ow5kw3pw1
+mb2ic5oc7ih4oh4kh3ph1iw5ow5kw3pw1
+mb2ic5oc7id3od3kd3pd1ih4oh4kh3ph1iw5ow5kw3pw1
+--attr-zero-points=src:common:-2+dst:common:1
+mb2ic5oc7iw5ow5kw3pw1
+mb2ic5oc7ih4oh4kh3ph1iw5ow5kw3pw1
+mb2ic5oc7id3od3kd3pd1ih4oh4kh3ph1iw5ow5kw3pw1
+--attr-scales=src:common:0.5+wei:per_oc --attr-post-ops=sum:0.5+relu
+mb2ic5oc7iw5ow5kw3pw1
+mb2ic5oc7ih4oh4kh3ph1iw5ow5kw3pw1
+mb2ic5oc7id3od3kd3pd1ih4oh4kh3ph1iw5ow5kw3pw1
