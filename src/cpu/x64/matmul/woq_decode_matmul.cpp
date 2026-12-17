@@ -397,6 +397,21 @@ decode_fma_block(const uint16_t *src, const uint8_t *wei, const float *scale,
     for (int m = 0; m < M; ++m)
         _mm512_storeu_ps(out + m * 16, total[m]);
 }
+// bfloat16_t scalar assignment invokes a one-element JIT converter. Keep the
+// hot output path vectorized, including masked N tails after scalar post-ops.
+__attribute__((target("avx512f,avx512bw,avx512vl,avx512bf16"))) static void
+store_bf16_output(const float *src, uint16_t *dst, dim_t M, dim_t N, dim_t n,
+        dim_t tile_n) {
+    for (dim_t m = 0; m < M; ++m)
+        for (dim_t v = 0; v < tile_n; v += 16) {
+            const dim_t valid = std::min<dim_t>(16, N - n - v);
+            if (valid <= 0) break;
+            const __mmask16 mask = (1u << valid) - 1;
+            const __m256i b = (__m256i)_mm512_cvtneps_pbh(
+                    _mm512_loadu_ps(src + m * tile_n + v));
+            _mm256_mask_storeu_epi16(dst + m * N + n + v, mask, b);
+        }
+}
 #endif
 status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
 #if DNNL_WOQ_DECODE_INTRINSICS
@@ -467,21 +482,24 @@ status_t woq_decode_matmul_t::execute(const exec_ctx_t &ctx) const {
             }
 #undef DECODE_CASE
 #undef DECODE_TYPE
-            for (dim_t m = 0; m < p->M; ++m) {
-                for (dim_t l = 0; l < 16 && nb * 16 + l < p->N; ++l) {
-                    const dim_t n = nb * 16 + l, off = m * p->N + n;
-                    float v = out[m * 16 + l];
-                    if (bias)
-                        v += io::load_float_value(
-                                p->weights_md(1)->data_type, bias, n);
-                    ref_post_ops_t::args_t args;
-                    args.ctx = &ctx;
-                    args.l_offset = off;
-                    args.dst_md = p->dst_md();
-                    post_ops_->execute(v, args);
-                    dst[off] = v;
+            if (bias || p->attr()->post_ops_.len()) {
+                for (dim_t m = 0; m < p->M; ++m) {
+                    for (dim_t l = 0; l < 16 && nb * 16 + l < p->N; ++l) {
+                        const dim_t n = nb * 16 + l, off = m * p->N + n;
+                        float &v = out[m * 16 + l];
+                        if (bias)
+                            v += io::load_float_value(
+                                    p->weights_md(1)->data_type, bias, n);
+                        ref_post_ops_t::args_t args;
+                        args.ctx = &ctx;
+                        args.l_offset = off;
+                        args.dst_md = p->dst_md();
+                        post_ops_->execute(v, args);
+                    }
                 }
             }
+            store_bf16_output(out, reinterpret_cast<uint16_t *>(dst), p->M,
+                    p->N, nb * 16, 16);
         }
     });
     return status::success;

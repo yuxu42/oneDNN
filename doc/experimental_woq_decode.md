@@ -29,7 +29,15 @@ weight-pair packing. It preserves existing U8 pair-packed blocked weights.
 N16 register kernels are grouped into N64 worker chunks for M1, N32 for M2..4,
 to avoid adjacent BF16 destination halves sharing cachelines across workers.
 It separately passed51 benchdnn cases,35 protected highprecision references,
-and8 nonfinite/extreme protected-buffer references. It has not yet been timed.
+and8 nonfinite/extreme protected-buffer references. Its first timing attempt was interrupted by contention before completing a
+five-sample cell, so no accepted performance result exists yet.
+
+All selectors now convert/store BF16 output in vectors with masked tails,
+without calling the one-element `bfloat16_t::operator=(float)` JIT converter
+inside the output loop. Empty bias/post-op configurations bypass the scalar
+output loop entirely; bias/eltwise retain scalar FP32 processing followed by
+vector conversion. This increment passed51 benchdnn cases,35 ordinary and8
+exceptional protected-buffer references; the new binary has not yet been timed.
 
 ## Admission and fallback
 
