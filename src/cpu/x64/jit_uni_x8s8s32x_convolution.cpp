@@ -521,6 +521,157 @@ status_t jit_uni_x8s8s32x_convolution_fwd_t<isa>::execute_forward_2d_dw(
 }
 
 template <cpu_isa_t isa>
+status_t jit_uni_x8s8s32x_convolution_fwd_t<isa>::execute_forward_3d_dw(
+        const exec_ctx_t &ctx) const {
+    const auto *jcp_ptr = &pd()->jcp_;
+    auto src = CTX_IN_MEM(const char *, DNNL_ARG_SRC);
+    auto weights = CTX_IN_MEM(const char *, DNNL_ARG_WEIGHTS);
+    auto bias = CTX_IN_MEM(const char *, DNNL_ARG_BIAS);
+    auto dst = CTX_OUT_MEM(char *, DNNL_ARG_DST);
+    const auto post_ops_binary_rhs_arg_vec
+            = binary_injector::prepare_binary_args(pd()->jcp_.post_ops, ctx);
+
+    const int32_t *src_zero_points = CTX_IN_MEM(
+            const int32_t *, DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC);
+    const int32_t *dst_zero_points = CTX_IN_MEM(
+            const int32_t *, DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST);
+
+    const memory_desc_wrapper src_d(pd()->src_md());
+    const memory_desc_wrapper dst_d(pd()->dst_md());
+    const memory_desc_wrapper weights_d(pd()->weights_md(0));
+    const memory_desc_wrapper bias_d(pd()->weights_md(1));
+
+    const size_t bia_dt_size
+            = pd()->with_bias() ? types::data_type_size(bias_d.data_type()) : 0;
+    const size_t dst_dt_size = types::data_type_size(dst_d.data_type());
+
+    assert(jcp_ptr->ic_block == 1);
+    assert(jcp_ptr->oc_block == 1);
+    assert(jcp_ptr->nb_ic == 1);
+    assert(jcp_ptr->nb_oc == 1);
+    assert(jcp_ptr->nb_oc_blocking == 1);
+    assert(jcp_ptr->nb_ch % jcp_ptr->nb_ch_blocking == 0);
+
+    const void *src_scales
+            = CTX_IN_MEM(const void *, DNNL_ARG_ATTR_SCALES | DNNL_ARG_SRC);
+    const void *wei_scales
+            = CTX_IN_MEM(const void *, DNNL_ARG_ATTR_SCALES | DNNL_ARG_WEIGHTS);
+    const void *dst_scales
+            = CTX_IN_MEM(const void *, DNNL_ARG_ATTR_SCALES | DNNL_ARG_DST);
+
+    // Destination scale is common: initialize once, not concurrently per tile.
+    float *dst_scales_inv_ptr = nullptr;
+    if (jcp_ptr->with_dst_scales) {
+        dst_scales_inv_ptr = ctx.get_scratchpad_grantor().template get<float>(
+                key_conv_dst_scales);
+        dst_scales_inv_ptr[0] = 1.f / static_cast<const float *>(dst_scales)[0];
+    }
+
+    size_t offset = weights_d.size() - weights_d.additional_buffer_size();
+    auto w = const_cast<char *>(weights);
+    const int32_t *compensation = (jcp_ptr->signed_input)
+            ? reinterpret_cast<int32_t *>(&w[offset])
+            : nullptr;
+    const int32_t *zp_compensation = jcp_ptr->src_zero_point
+            ? reinterpret_cast<int32_t *>(&w[offset])
+                    + (jcp_ptr->signed_input
+                                    ? jcp_ptr->nb_ch * jcp_ptr->ch_block
+                                    : 0)
+            : nullptr;
+    const dim_t nb_groups = jcp_ptr->nb_ch / jcp_ptr->nb_ch_blocking;
+
+    parallel_nd(jcp_ptr->mb, jcp_ptr->od, jcp_ptr->oh, jcp_ptr->nb_ow,
+            nb_groups,
+            [= COMPAT_THIS_CAPTURE](
+                    dim_t n, dim_t od_s, dim_t oh_s, dim_t owb, dim_t gg) {
+        const auto &jcp = *jcp_ptr;
+
+        const dim_t group_block = jcp.ch_block;
+
+        auto p = jit_conv_args_t();
+
+        const size_t src_d_stride = src_d.blk_off(0, 0, 1);
+        const size_t src_h_stride = src_d.blk_off(0, 0, 0, 1);
+        const size_t wht_d_stride = wht_blk_off(weights_d, 0, 0, 0, 1);
+        const size_t wht_h_stride = wht_blk_off(weights_d, 0, 0, 0, 0, 1);
+
+        const dim_t gb = gg * jcp.nb_ch_blocking;
+        const dim_t g = gb * group_block;
+
+        const dim_t ih_s = -jcp.t_pad + oh_s * jcp.stride_h;
+        const dim_t ow_s = owb * jcp.ow_block;
+        const dim_t iw_s = ow_s * jcp.stride_w;
+
+        auto bias_w = bias ? bias + (bias_d.blk_off(g) * bia_dt_size) : nullptr;
+        const int32_t *compensation_w
+                = jcp.signed_input ? compensation + g : nullptr;
+
+        const dim_t id_s = -jcp.f_pad + od_s * jcp.stride_d;
+        const dim_t dilate_d = jcp.dilate_d + 1;
+        const dim_t i_f_overflow = nstl::min<dim_t>(
+                jcp.kd, div_up(nstl::max<dim_t>(0, -id_s), dilate_d));
+        const dim_t i_back_overflow = nstl::min<dim_t>(jcp.kd,
+                div_up(nstl::max<dim_t>(
+                               0, id_s - jcp.id + (jcp.kd - 1) * dilate_d + 1),
+                        dilate_d));
+        const dim_t kd_padding
+                = nstl::max<dim_t>(0, jcp.kd - i_f_overflow - i_back_overflow);
+
+        auto dst_w = dst + dst_dt_size * dst_d.blk_off(n, g, od_s, oh_s, ow_s);
+        // Use signed offsets until the first valid depth/height tap is reached.
+        const dim_t src_offset = src_d.blk_off(n, g, id_s, ih_s, iw_s);
+        auto wht_w = weights + wht_blk_off(weights_d, gb, 0);
+
+        const float *wei_scales_ptr = jcp.with_wei_scales
+                ? static_cast<const float *>(wei_scales) + jcp.is_oc_scale * g
+                : nullptr;
+
+        const dim_t dilate_h = jcp.dilate_h + 1;
+        const dim_t i_t_overflow = nstl::min<dim_t>(
+                jcp.kh, div_up(nstl::max<dim_t>(0, -ih_s), dilate_h));
+        const dim_t i_b_overflow = nstl::min<dim_t>(jcp.kh,
+                div_up(nstl::max<dim_t>(
+                               0, ih_s - jcp.ih + (jcp.kh - 1) * dilate_h + 1),
+                        dilate_h));
+        const dim_t kh_padding
+                = nstl::max<dim_t>(0, jcp.kh - i_t_overflow - i_b_overflow);
+
+        const size_t wei_stride = (jcp.signed_input || jcp.src_zero_point)
+                ? 0
+                : i_f_overflow * wht_d_stride + i_t_overflow * wht_h_stride;
+        const dim_t padded_src_offset = src_offset
+                + i_f_overflow * dilate_d * static_cast<dim_t>(src_d_stride)
+                + i_t_overflow * dilate_h * static_cast<dim_t>(src_h_stride);
+        p.src = src + padded_src_offset;
+        p.dst = dst_w;
+        p.filt = wht_w + wei_stride;
+        p.bias = bias_w;
+        p.compensation = compensation_w;
+        p.zp_compensation = jcp.src_zero_point ? zp_compensation + g : nullptr;
+        p.src_zero_point = src_zero_points;
+        p.dst_zero_point = dst_zero_points;
+        p.oc_blocks = gb;
+        p.kh_padding = kh_padding;
+        p.kd_padding = kd_padding;
+        p.f_overflow = i_f_overflow;
+        p.back_overflow = i_back_overflow;
+        p.src_scales = src_scales;
+        p.wei_scales = wei_scales_ptr;
+        p.dst_scales = dst_scales_inv_ptr;
+        p.t_overflow = i_t_overflow;
+        p.b_overflow = i_b_overflow;
+        p.owb = owb;
+
+        p.post_ops_binary_rhs_arg_vec = post_ops_binary_rhs_arg_vec.data();
+        p.dst_orig = dst;
+        p.oc_off = g * sizeof(float);
+
+        (*kernel_)(&p);
+    });
+    return status::success;
+}
+
+template <cpu_isa_t isa>
 status_t jit_uni_x8s8s32x_convolution_fwd_t<isa>::execute_forward_3d(
         const exec_ctx_t &ctx) const {
     const auto *jcp_ptr = &pd()->jcp_;
