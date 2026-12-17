@@ -1,9 +1,10 @@
 # Experimental small-M weights-only matmul
 
 This is an **opt-in implementation prototype, not a decode performance fix**.
-Set `ONEDNN_EXPERIMENTAL_WOQ_DECODE=1` before creating a primitive descriptor
+Set `ONEDNN_EXPERIMENTAL_WOQ_DECODE=1` for per-weight BF16-rounded decompression,
+or `=2` for grouped-algebra decompression, before creating a primitive descriptor
 for development/testing. Normal dispatch is unchanged when the variable is
-absent or differs from `1`. This variable is experimental and not a stable API.
+absent or differs from `1`/`2`. This variable is experimental and not a stable API.
 
 The `woq_decode:avx512_core_bf16` primitive retains compressed weights throughout
 execution, decompresses only register-sized blocks, rounds weights to BF16, and
@@ -12,6 +13,15 @@ scratchpad or persist expanded weights. Per-worker temporary storage holds only
 up to 64 FP32 output accumulators, independent of K and N. Two FP32 reduction
 streams per row remove dot-product dependencies; results need not be bitwise
 identical to the existing buffered implementation.
+
+Selector2 is admitted only with `fpmath:any:true`. It accumulates the exact
+BF16-representable integer q, then applies `(sum(A*q)-ZP*sum(A))*scale` once per
+K group. Source sums are computed once per row/group and shared across all N
+blocks; their FP32 scratch is only `M*K/group_k` elements (32 bytes for
+M1/K1024/U4group128), independent of N. This is algebraically equivalent to
+FP32 dequantization and does not reproduce per-weight BF16 rounding. The
+existing matmul reference uses FP32 dequantization; fpmath ANY permits, but does
+not require, reduced precision. Selector2 rejects stricter fpmath modes.
 
 ## Admission and fallback
 
@@ -43,6 +53,10 @@ ONEDNN_EXPERIMENTAL_WOQ_DECODE=1 ONEDNN_VERBOSE=1 \
   --batch=tests/benchdnn/inputs/matmul/harness_woq_decode_fallback
 ```
 
+For selector2, run `harness_woq_decode_grouped` with
+`ONEDNN_EXPERIMENTAL_WOQ_DECODE=2`. The BF16-math-only cases in the original
+batch deliberately fall through when selector2 is requested.
+
 ## Status and next work
 
 Correctness is verified with benchdnn, independent double-accumulation references,
@@ -50,7 +64,9 @@ N-tail and K-tail cases, and a protected compressed-weight allocation. In the
 controlled one-thread M=1 U4 1024x3584 microbenchmark, the prototype is **slower**:
 599.28us versus468.04us existing matmul (median of five alternating invocations,
 100 cold-weight executions per invocation). Hence it is not enabled by default.
-No model accuracy/TPOT gate is changed, and no end-to-end improvement is claimed.
+Selector2 separately passed 47 benchdnn cases and 35 independent protected-buffer
+highprecision references; its performance has not yet been measured. No model
+accuracy/TPOT gate is changed, and no end-to-end improvement is claimed.
 
 Next: improve register-block scheduling/decompression throughput (consider the
 existing old-fork register-decompression JIT body, within Matmul only), then
