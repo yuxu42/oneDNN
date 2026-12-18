@@ -416,7 +416,8 @@ void jit_uni_x8s8s32x_fwd_kernel_vmm_t<isa, Vmm>::compute_ker_dw(int ur_w,
     };
 
     auto kernel_offset = [this](int ci, int ki) -> dim_t {
-        return jcp.typesize_in * ((ci * jcp.kh * jcp.kw + ki) * jcp.ch_block);
+        return jcp.typesize_in
+                * ((ci * jcp.kd * jcp.kh * jcp.kw + ki) * jcp.ch_block);
     };
 
     auto compute = [this](Vmm vreg_acc, Vmm vreg_wei, Vmm vreg_src) {
@@ -1381,9 +1382,6 @@ status_t jit_uni_x8s8s32x_fwd_kernel_t<isa>::init_conf(jit_conv_conf_t &jcp,
             !((jcp.dst_zero_point || jcp.src_zero_point) && jcp.is_fused_conv),
             VERBOSE_UNSUPPORTED_FEATURE,
             "fused depthwise convolution does not support zero-point");
-
-    VDISPATCH_CONV_IC(!(is_3d && jcp.is_depthwise), VERBOSE_UNSUPPORTED_FEATURE,
-            "unsupported depthwise implementation for 3D convolution");
 
     const bool is_avx2 = isa == avx2;
     if (jcp.is_depthwise) {

@@ -149,6 +149,7 @@ if(DNNL_TARGET_ARCH STREQUAL "X64" AND NOT DNNL_CPU_RUNTIME STREQUAL "NONE")
         test_isa_mask.cpp
         test_isa_hints.cpp
         test_isa_iface.cpp
+        test_convolution_dw_fusion.cpp
         )
     foreach(TEST_FILE ${X64_PRIM_TEST_CASES_SRC})
         list(APPEND PRIM_TEST_CASES_SRC "${TEST_FILE}")
@@ -231,6 +232,13 @@ function(register_gtest exe src)
     else()
         add_dnnl_test(${exe} ${exe})
         maybe_configure_windows_test(${exe} TEST)
+        if(exe STREQUAL "test_convolution_dw_fusion")
+            # Execute this ISA-specific regression rather than silently
+            # bypassing it when the native host supports a higher ISA.
+            # Real AVX2-only verification is additionally run under SDE.
+            set_property(TEST ${exe} APPEND PROPERTY ENVIRONMENT
+                "ONEDNN_MAX_CPU_ISA=AVX2")
+        endif()
     endif()
 endfunction()
 

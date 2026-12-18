@@ -68,7 +68,30 @@ struct jit_avx2_1x1_convolution_fwd_t : public primitive_t {
                     attr_.set_default_formats(dst_md(0)) == status::success,
                     VERBOSE_UNSUPPORTED_POSTOP);
 
-            const convolution_desc_t *conv_d = desc();
+            convolution_desc_t conv_1x1 = *desc();
+            const int dw_index
+                    = attr_.post_ops_.find(primitive_kind::convolution);
+            legacy_dw_ = dw_index >= 0
+                    && attr_.post_ops_.entry_[dw_index].is_legacy_dw;
+            if (legacy_dw_) {
+                const auto &dw
+                        = attr_.post_ops_.entry_[dw_index].depthwise_conv_old;
+                VDISPATCH_CONV(ndims() == 4 && dw.in_dt == f32,
+                        VERBOSE_UNSUPPORTED_DT);
+                final_dst_md_ = dst_md_;
+                dims_t intermediate = {MB(), OC(), dw.in_h, dw.in_w};
+                const auto tag
+                        = memory_desc_wrapper(dst_md_).matches_one_of_tag(
+                                format_tag::nChw8c, format_tag::nhwc);
+                // The legacy API historically supports blocked f32 data only.
+                VDISPATCH_CONV(
+                        tag == format_tag::nChw8c, VERBOSE_UNSUPPORTED_TAG);
+                CHECK(memory_desc_init_by_tag(
+                        dst_md_, 4, intermediate, f32, tag));
+                conv_1x1.dst_desc = dst_md_;
+                conv_1x1.padding[1][0] = conv_1x1.padding[1][1] = 0;
+            }
+            const convolution_desc_t *conv_d = &conv_1x1;
             const memory_desc_t *src_d = src_md();
 
             // TODO: make `rtus_prepare` assign initialized object to `rtus_`
@@ -129,6 +152,8 @@ struct jit_avx2_1x1_convolution_fwd_t : public primitive_t {
 
         jit_1x1_conv_conf_t jcp_ = utils::zero<decltype(jcp_)>();
         reduce_to_unit_stride_t rtus_ = utils::zero<decltype(rtus_)>();
+        bool legacy_dw_ = false;
+        memory_desc_t final_dst_md_ {};
         jit_conv_conf_t *jcp_dw_ = nullptr;
         std::unique_ptr<cpu_convolution_fwd_pd_t> dw_conv_pd_;
 
@@ -164,6 +189,8 @@ struct jit_avx2_1x1_convolution_fwd_t : public primitive_t {
         }
 
         status_t copy(const pd_t &other) {
+            legacy_dw_ = other.legacy_dw_;
+            final_dst_md_ = other.final_dst_md_;
             jcp_ = other.jcp_;
             rtus_ = other.rtus_;
             jcp_dw_ = nullptr;
@@ -203,11 +230,15 @@ struct jit_avx2_1x1_convolution_fwd_t : public primitive_t {
                     VERBOSE_1x1CONV_HEURISTIC_FAIL, "higher ISA is supported");
 
             VDISPATCH_CONV_IC(
-                    attr_1x1.post_ops_.find(primitive_kind::sum) == -1,
+                    attr_1x1.post_ops_.find(primitive_kind::sum, 0,
+                            legacy_dw_ ? attr_1x1.post_ops_.find(
+                                                 primitive_kind::convolution)
+                                       : -1)
+                            == -1,
                     VERBOSE_UNSUPPORTED_FEATURE, "unsupported sum post-op");
 
             // TODO: Below may be further tuned.
-            VDISPATCH_CONV_IC(l2_cache * 2 < src_d.size(),
+            VDISPATCH_CONV_IC(legacy_dw_ || l2_cache * 2 < src_d.size(),
                     VERBOSE_1x1CONV_HEURISTIC_FAIL, "cache size check failed");
 
             // load_grp_count check can be redundant due to l2 check
@@ -222,8 +253,8 @@ struct jit_avx2_1x1_convolution_fwd_t : public primitive_t {
             convolution_desc_t cd_dw;
             primitive_attr_t attr_dw;
 
-            CHECK(get_depthwise_conv_desc(
-                    cd_dw, src_md, attr_1x1, attr_dw, dw_po_index));
+            CHECK(get_depthwise_conv_desc(cd_dw, src_md, attr_1x1, attr_dw,
+                    dw_po_index, legacy_dw_ ? &final_dst_md_ : nullptr));
 
             auto fusable_pd
                     = make_unique_pd<dw_pd_t<avx2>>(&cd_dw, &attr_dw, nullptr);
@@ -234,8 +265,9 @@ struct jit_avx2_1x1_convolution_fwd_t : public primitive_t {
             VDISPATCH_CONV_IC(
                     dnnl_memory_desc_equal(&src_md, dw_conv_pd_->src_md(0)),
                     VERBOSE_INCONSISTENT_MDS, "src_md", "dw_conv_pd_->src_md");
-            VDISPATCH_CONV_IC(
-                    jcp_1x1.oc_without_padding % jcp_1x1.oc_block == 0,
+            VDISPATCH_CONV_IC(legacy_dw_
+                            || jcp_1x1.oc_without_padding % jcp_1x1.oc_block
+                                    == 0,
                     VERBOSE_1x1CONV_HEURISTIC_FAIL,
                     "output-channel is not an exact multiple of oc_block");
             VDISPATCH_CONV_IC(IMPLICATION(jcp_dw->ow_block,
@@ -310,6 +342,9 @@ struct jit_avx2_1x1_convolution_fwd_t : public primitive_t {
     using data_t = typename prec_traits_t<data_type::f32>::type;
 
     status_t execute(const exec_ctx_t &ctx) const override {
+        if (pd()->jcp_.with_dw_conv)
+            CHECK(validate_legacy_depthwise_buffers(pd()->attr()->post_ops_,
+                    ctx, pd()->jcp_.oc_without_padding, pd()->jcp_.oc_block));
         execute_forward(ctx);
         return status::success;
     }

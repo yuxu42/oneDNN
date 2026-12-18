@@ -262,14 +262,22 @@ status_t jit_uni_dw_conv_fwd_kernel_t::init_conf(jit_conv_conf_t &jcp,
                         broadcasting_strategy_t::no_broadcast);
     }
 
+    jcp.with_depthwise = post_ops.find(primitive_kind::depthwise) != -1;
+    jcp.with_quantization = post_ops.find(primitive_kind::quantization) != -1;
+    // Legacy data pointers use explicit channel offsets supplied by the driver.
+    // The nxc kernel also loops over channels internally, which is unsupported.
+    VDISPATCH_CONV_IC(!(jcp.with_depthwise || jcp.with_quantization)
+                    || (!is_data_layout_nxc && !is_bf16 && !is_f16),
+            VERBOSE_UNSUPPORTED_FEATURE,
+            "legacy post-ops require blocked f32 data");
     jcp.post_ops = post_ops;
 
     using namespace injector;
     static constexpr bool sum_at_pos_0_only = true;
     static constexpr bool sum_requires_scale_one = true;
-    const bool post_ops_ok_ = post_ops_ok(
-            post_ops_ok_args_t(isa, {eltwise, binary, sum}, jcp.post_ops,
-                    &dst_d, sum_at_pos_0_only, sum_requires_scale_one));
+    const bool post_ops_ok_ = post_ops_ok(post_ops_ok_args_t(isa,
+            {eltwise, binary, sum, depthwise, quantization}, jcp.post_ops,
+            &dst_d, sum_at_pos_0_only, sum_requires_scale_one));
     VDISPATCH_CONV_IC(post_ops_ok_, VERBOSE_UNSUPPORTED_POSTOP);
 
     const bool ok_to_pad_channels = true && !is_data_layout_nxc

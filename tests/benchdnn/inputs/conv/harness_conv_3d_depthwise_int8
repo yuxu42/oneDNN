@@ -1,0 +1,42 @@
+# Fork #17 regression: 3D int8 depthwise, ndhwc, exact int32/f32 and saturated dst.
+# Run with ONEDNN_MAX_CPU_ISA=AVX512_CORE_VNNI,AVX2,SSE41 as separate runs.
+# Use --impl=jit_int8 (AVX512) or --impl=jit_uni_int8 (AVX2/SSE41) to require
+# the restored kernel rather than brdgmm/gemm/ref; check zero skipped cases.
+--ctx-init=4 --ctx-exe=4
+--dir=FWD_D,FWD_B --dt=u8:s8:s32,s8:s8:s32,u8:s8:u8,s8:s8:f32
+--stag=ndhwc --wtag=any --dtag=ndhwc
+# Interior and non-unit depth stride.
+g8mb2ic8oc8id6ih5iw11od4oh3ow9kd3kh3kw3
+# Tail groups, all six borders, and width tail.
+g17mb2ic17oc17id4ih5iw11od4oh5ow11kd3kh3kw3pd1ph1pw1
+# Multiple blocked channel groups: kernel group stride must include kd.
+g32mb1ic32oc32id5ih4iw9od3oh2ow7kd3kh3kw3
+g48mb2ic48oc48id4ih5iw13od4oh5ow13kd3kh3kw3pd1ph1pw1
+g64mb1ic64oc64id5ih5iw15od3oh3ow8kd3kh3kw3sd2sh2sw2pd1ph1pw1
+# Depth/height/width dilation, asymmetrical ending padding and strides.
+g24mb2ic24oc24id7ih6iw13od3oh4ow7kd3kh2kw3sd2sh2sw2dd1dh2dw1pd1ph2pw2
+# Tiny group tail and output planes with zero valid depth/height taps.
+g3mb1ic3oc3id1ih1iw7od5oh5ow7kd3kh3kw3pd3ph3pw1
+# 1x1 spatial taps still traverse multiple depth slices.
+g65mb1ic65oc65id5ih3iw17od3oh3ow17kd3kh1kw1
+# Explicit asymmetric front/back, top/bottom and left/right padding.
+g17mb2ic17oc17id6ih6iw10od3oh3ow5kd3kh3kw3sd2sh2sw2pd1ph0pw1
+# Long output row exercises width-block dispatch as well as the unroll tail.
+g16mb1ic16oc16id3ih1iw257od1oh1ow257kd3kh1kw3pw1
+
+# Runtime scale/zp and binary post-op regression, signed and unsigned input.
+--dir=FWD_B --dt=u8:s8:u8,s8:s8:s8
+--attr-scales=src:common:0.25+wei:per_oc+dst:common:2
+--attr-zero-points=src:common:5+dst:common:3
+--attr-post-ops=sum:0.5
+--attr-scratchpad=user
+g17mb2ic17oc17id5ih4iw11od3oh4ow11kd3kh3kw3sd2pd1ph1pw1
+g48mb1ic48oc48id7ih6iw13od3oh4ow7kd3kh2kw3sd2sh2sw2dd1dh2dw1pd1ph2pw2
+--attr-zero-points= --attr-post-ops=add:f32:per_oc
+--dt=u8:s8:f32,s8:s8:f32
+g17mb2ic17oc17id4ih5iw11od4oh5ow11kd3kh3kw3pd1ph1pw1
+g48mb1ic48oc48id5ih4iw9od3oh2ow7kd3kh3kw3
+
+# Both runtime zero-points and binary per-channel post-op on fully padded planes.
+--attr-zero-points=src:common:5+dst:common:3 --dt=u8:s8:s8,s8:s8:s8
+g17mb2ic17oc17id1ih1iw7od5oh5ow7kd3kh3kw3pd3ph3pw1

@@ -3199,21 +3199,6 @@ void jit_avx512_core_amx_bwd_data_kernel_t::init_runtime_counters(
     is_buffer_empty_ = true;
 }
 
-bool jit_avx512_core_amx_bwd_data_kernel_t::maybe_eltwise(int position) {
-    using namespace primitive_kind;
-    const auto &p = attr_.post_ops_;
-
-    if (position == 0) {
-        /* eltwise before sum */
-        return p.contain(eltwise, 0);
-    } else if (position == 1) {
-        /* eltwise after sum */
-        return p.contain(sum, 0) && p.contain(eltwise, 1);
-    }
-
-    return false;
-}
-
 Ymm jit_avx512_core_amx_bwd_data_kernel_t::ymm_mask(
         const Ymm &ymm_in, bool mask_flag, bool store) {
     return mask_flag ? (store ? ymm_in | ktail_mask : ymm_in | ktail_mask | T_z)
@@ -3272,7 +3257,8 @@ void jit_avx512_core_amx_bwd_data_kernel_t::store_output_vector_xf16(
     }
 
     const int eltwise_ind = p.find(primitive_kind::eltwise);
-    if (eltwise_ind != -1) eltwise_injector_->compute_vector(zmm_out.getIdx());
+    if (eltwise_ind != -1)
+        eltwise_injectors_[eltwise_ind]->compute_vector(zmm_out.getIdx());
 
     const Ymm ymm_out = Ymm(zmm_out.getIdx());
     const Ymm ymm_out_k = ymm_mask(ymm_out, mask_flag, true);
@@ -3344,20 +3330,23 @@ void jit_avx512_core_amx_bwd_data_kernel_t::store_output_vector_int8(
 
     if (jcp.with_bias) vaddps(zmm_out, zmm_out, zmm_bias);
 
-    /* Do post-ops */
-    if (maybe_eltwise(0)) eltwise_injector_->compute_vector(zmm_out.getIdx());
-    if (p_sum_scale) { // post_op: sum
-        cvt2ps(jcp.dsrc_dt, zmm_prev_dst, addr, mask_flag);
-        if (*p_sum_zp != 0) {
-            vcvtdq2ps(zmm_sum_zp, ptr_b[reg_ptr_sum_zp]);
-            vsubps(zmm_prev_dst, zmm_sum_zp);
+    // Preserve the requested order and use each eltwise's own parameters.
+    // Admission below still restricts sum to the existing supported patterns.
+    for (int i = 0; i < p.len(); ++i) {
+        if (p.entry_[i].is_eltwise()) {
+            eltwise_injectors_[i]->compute_vector(zmm_out.getIdx());
+        } else if (p.entry_[i].is_sum(false, false)) {
+            cvt2ps(jcp.dsrc_dt, zmm_prev_dst, addr, mask_flag);
+            if (*p_sum_zp != 0) {
+                vcvtdq2ps(zmm_sum_zp, ptr_b[reg_ptr_sum_zp]);
+                vsubps(zmm_prev_dst, zmm_sum_zp);
+            }
+            if (*p_sum_scale == 1.f)
+                vaddps(zmm_out, zmm_prev_dst);
+            else
+                vfmadd231ps(zmm_out, zmm_prev_dst, zword_b[reg_ptr_sum_scale]);
         }
-        if (*p_sum_scale == 1.f)
-            vaddps(zmm_out, zmm_prev_dst);
-        else
-            vfmadd231ps(zmm_out, zmm_prev_dst, zword_b[reg_ptr_sum_scale]);
     }
-    if (maybe_eltwise(1)) eltwise_injector_->compute_vector(zmm_out.getIdx());
 
     if (jcp.with_dst_scales) {
         mov(reg_ptr_dst_scales, ptr[param1 + GET_OFF(dst_scales)]);
@@ -3688,7 +3677,9 @@ void jit_avx512_core_amx_bwd_data_kernel_t::generate() {
 
     postamble();
 
-    if (jcp.with_eltwise) eltwise_injector_->prepare_table();
+    for (const auto &injector : eltwise_injectors_) {
+        if (injector) injector->prepare_table();
+    }
 }
 
 bool jit_avx512_core_amx_bwd_data_kernel_t::post_ops_ok(
@@ -3706,6 +3697,15 @@ bool jit_avx512_core_amx_bwd_data_kernel_t::post_ops_ok(
         else
             return p.contain(sum, idx);
     };
+
+    // int8 deconvolution can apply a chain of eltwise operations after
+    // scaling and bias. Do not extend the xf16 or sum admission rules.
+    if (utils::one_of(jcp.ddst_dt, data_type::u8, data_type::s8)) {
+        bool all_eltwise = true;
+        for (int i = 0; i < p.len(); ++i)
+            all_eltwise = all_eltwise && is_eltwise(i);
+        if (all_eltwise) return true;
+    }
 
     switch (p.len()) {
         case 0: return true;

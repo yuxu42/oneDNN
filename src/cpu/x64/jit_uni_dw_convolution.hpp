@@ -22,6 +22,7 @@
 #include "common/primitive.hpp"
 
 #include "cpu/cpu_convolution_pd.hpp"
+#include "cpu/dw_convolution_utils.hpp"
 #include "cpu/x64/cpu_barrier.hpp"
 #include "cpu/x64/cpu_reducer.hpp"
 
@@ -60,6 +61,8 @@ struct jit_uni_dw_convolution_fwd_base_t : public primitive_t {
     }
 
     status_t execute(const exec_ctx_t &ctx) const override {
+        CHECK(validate_legacy_depthwise_buffers(pd()->attr()->post_ops_, ctx,
+                pd()->jcp_.oc_without_padding, pd()->jcp_.ch_block));
         execute_forward(ctx);
         return status::success;
     }

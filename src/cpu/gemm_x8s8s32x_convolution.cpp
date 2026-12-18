@@ -16,6 +16,7 @@
 *******************************************************************************/
 
 #include <atomic>
+#include <vector>
 
 #include "common/c_types_map.hpp"
 #include "common/dnnl_thread.hpp"
@@ -127,6 +128,24 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward(
     const int32_t *dst_zero_points = CTX_IN_MEM(
             const int32_t *, DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST);
 
+    const auto &attr = *pd()->attr();
+    const auto legacy_buffer_ok
+            = [&](int arg, const legacy_zero_points_t &spec, data_type_t dt) {
+        if (spec.has_default_values()) return true;
+        if (!CTX_IN_MEM(const void *, arg)) return false;
+        const auto md = ctx.memory_mdw(arg);
+        return md.data_type() == dt && md.nelems() >= spec.count_
+                && md.ndims() == 1 && md.is_plain()
+                && md.blocking_desc().strides[0] == 1;
+    };
+    if (!legacy_buffer_ok(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC,
+                attr.input_zero_points_, data_type::u8)
+            || !legacy_buffer_ok(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST,
+                    attr.output_compensations_, data_type::s32)
+            || !legacy_buffer_ok(DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS,
+                    attr.weights_zero_points_, data_type::f32))
+        return status::invalid_arguments;
+
     const auto post_ops_binary_rhs_arg_vec
             = binary_injector_utils::prepare_binary_args(
                     this->pd()->attr()->post_ops_, ctx);
@@ -167,6 +186,70 @@ static const int32_t *get_wei_comp(
     return reinterpret_cast<const int32_t *>(&weights[comp_off]);
 }
 
+// Pack precisely the logical reduction channels. Padded spatial points use
+// their channel zero point, so their centered contribution is zero, including
+// fully padded rows/planes, dilation and asymmetric borders. No channel tail
+// may read beyond the runtime zero-point buffer.
+static void legacy_im2col(const conv_gemm_conf_t &jcp, const char *src,
+        uint8_t *col, std::vector<int64_t> &centered_sum,
+        std::vector<int64_t> &border_comp, const int8_t *wei,
+        const uint8_t *src_zp, bool common_zp, dim_t g, dim_t od, dim_t oh,
+        dim_t ow, dim_t hb, dim_t wb) {
+    const dim_t N = hb * wb;
+    const int shift = jcp.signed_input ? 128 : 0;
+    centered_sum.assign(N, 0);
+    border_comp.assign(N * jcp.oc, 0);
+    for (dim_t kd = 0; kd < jcp.kd; ++kd)
+        for (dim_t kh = 0; kh < jcp.kh; ++kh)
+            for (dim_t kw = 0; kw < jcp.kw; ++kw)
+                for (dim_t ic = 0; ic < jcp.ic; ++ic) {
+                    const int izp = src_zp
+                            ? src_zp[common_zp ? 0 : g * jcp.ic + ic]
+                            : 0;
+                    const dim_t k
+                            = ((kd * jcp.kh + kh) * jcp.kw + kw) * jcp.ic + ic;
+                    for (dim_t h = 0; h < hb; ++h)
+                        for (dim_t w = 0; w < wb; ++w) {
+                            const dim_t id = od * jcp.stride_d - jcp.f_pad
+                                    + kd * (jcp.dilate_d + 1);
+                            const dim_t ih = (oh + h) * jcp.stride_h - jcp.t_pad
+                                    + kh * (jcp.dilate_h + 1);
+                            const dim_t iw = (ow + w) * jcp.stride_w - jcp.l_pad
+                                    + kw * (jcp.dilate_w + 1);
+                            const bool valid = id >= 0 && id < jcp.id && ih >= 0
+                                    && ih < jcp.ih && iw >= 0 && iw < jcp.iw;
+                            int value = izp;
+                            if (valid) {
+                                const dim_t off
+                                        = ((id * jcp.ih + ih) * jcp.iw + iw)
+                                                * jcp.ngroups * jcp.ic
+                                        + ic;
+                                value = jcp.signed_input
+                                        ? reinterpret_cast<const int8_t *>(
+                                                  src)[off]
+                                        : reinterpret_cast<const uint8_t *>(
+                                                  src)[off];
+                            }
+                            const dim_t n = h * wb + w;
+                            // Legacy source zero points are u8, even for s8
+                            // input. If padded Zs cannot be represented as s8,
+                            // pack physical zero and restore W*Zs separately.
+                            // The weight correction still sees logical S=Zs.
+                            const bool residual_pad
+                                    = !valid && jcp.signed_input && izp > 127;
+                            col[k * N + n] = static_cast<uint8_t>(
+                                    (residual_pad ? 0 : value) + shift);
+                            if (residual_pad)
+                                for (dim_t oc = 0; oc < jcp.oc; ++oc)
+                                    border_comp[n * jcp.oc + oc]
+                                            += wei[k * jcp.oc * jcp.ngroups
+                                                       + oc]
+                                            * izp;
+                            centered_sum[n] += value - izp;
+                        }
+                }
+}
+
 status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
         const int nthr, const char *src_base, const int8_t *wei_base,
         const char *bia_base, void *dst_base, const float *scales,
@@ -187,7 +270,50 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
     const size_t dst_mb_stride = dst_md.blk_off(1);
     const size_t dst_g_stride = dst_md.blk_off(0, 1) * jcp.oc;
 
-    const auto &post_ops = pd()->attr()->post_ops_;
+    const auto &attr = *pd()->attr();
+    const bool with_input_zp = !attr.input_zero_points_.has_default_values();
+    const bool with_weights_zp
+            = !attr.weights_zero_points_.has_default_values();
+    const bool legacy = with_input_zp || with_weights_zp;
+    const uint8_t *input_zp = with_input_zp
+            ? CTX_IN_MEM(
+                      const uint8_t *, DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_SRC)
+            : nullptr;
+    const int32_t *output_comp = with_input_zp
+            ? CTX_IN_MEM(
+                      const int32_t *, DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_DST)
+            : nullptr;
+    const float *weights_zp = with_weights_zp
+            ? CTX_IN_MEM(const float *,
+                      DNNL_ARG_ATTR_ZERO_POINTS | DNNL_ARG_WEIGHTS)
+            : nullptr;
+    // Non-VNNI vpmaddubsw saturates a pair of full-range u8*s8
+    // products. Both low seven bits and the high bit (0 or 128) have
+    // pair sums in [-32768, 32767], so two integer GEMMs are exact.
+    const bool split_legacy
+            = legacy && platform::s8s8_weights_scale_factor() != 1.f;
+    std::vector<uint8_t> legacy_col;
+    std::vector<uint8_t> legacy_col_hi;
+    std::vector<int32_t> legacy_acc_hi;
+    std::vector<int64_t> centered_sum;
+    std::vector<float> legacy_comp;
+    std::vector<int64_t> border_comp;
+    std::vector<int32_t> legacy_offset;
+    std::vector<float> source_comp_fraction;
+    if (legacy) {
+        legacy_col.resize(jcp.ks * jcp.ic * jcp.oh_block * jcp.ow_block);
+        legacy_comp.resize(jcp.oc * jcp.oh_block * jcp.ow_block);
+    }
+    if (split_legacy) {
+        legacy_col_hi.resize(legacy_col.size());
+        legacy_acc_hi.resize(legacy_comp.size());
+    }
+    if (with_input_zp) {
+        legacy_offset.resize(jcp.oc);
+        source_comp_fraction.resize(jcp.oc);
+    }
+
+    const auto &post_ops = attr.post_ops_;
     const bool do_sum = post_ops.contain(primitive_kind::sum, 0);
     const float sum_scale = do_sum ? post_ops.entry_[0].sum.scale : 0;
 
@@ -197,6 +323,11 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
             + (ptrdiff_t)ithr * jcp.is * jcp.ic;
     int *__restrict acc = scratchpad.get<int>(key_conv_int_dat_in_acc_dt)
             + (ptrdiff_t)ithr * jcp.oh_block * jcp.ow_block * jcp.oc;
+
+    const float wei_adj_scale
+            = (wei_md.extra().flags & memory_extra_flags::scale_adjust)
+            ? wei_md.extra().scale_adjust
+            : 1.f;
 
     const int32_t *_wei_comp
             = jcp.signed_input ? get_wei_comp(wei_base, wei_md) : nullptr;
@@ -238,6 +369,20 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
         const int8_t *__restrict wei = wei_base + g * wei_g_stride;
         const int32_t *__restrict wei_comp
                 = _wei_comp ? _wei_comp + g * jcp.oc : nullptr;
+        if (with_input_zp) {
+            for (dim_t oc = 0; oc < jcp.oc; ++oc) {
+                // Keep integral source compensation in the s32 GEMM offset.
+                // Converting it to f32 separately loses low bits at 2^24.
+                const double adjusted = output_comp[g * jcp.oc + oc]
+                        * static_cast<double>(wei_adj_scale);
+                const int32_t integral = static_cast<int32_t>(adjusted);
+                source_comp_fraction[oc] = adjusted - integral;
+                legacy_offset[oc] = static_cast<int32_t>(
+                        static_cast<uint32_t>(integral)
+                        + (wei_comp ? static_cast<uint32_t>(wei_comp[oc]) : 0));
+            }
+            wei_comp = legacy_offset.data();
+        }
         const dim_t h_step = nstl::min(jcp.oh_block, jcp.oh - oh);
         const dim_t w_step = nstl::min(jcp.ow_block, jcp.ow - ow);
         if (jcp.im2col_sz && is_problem_3d)
@@ -248,7 +393,12 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
                     + ((od * jcp.oh + oh) * jcp.ow + ow) * jcp.dst_os_stride;
             char *__restrict dst = (char *)dst_base
                     + types::data_type_size(dst_md.data_type()) * dst_off;
-            if (jcp.im2col_sz) {
+            if (legacy) {
+                legacy_im2col(jcp, src, legacy_col.data(), centered_sum,
+                        border_comp, wei, input_zp,
+                        attr.input_zero_points_.count_ == 1, g, od, oh, ow,
+                        h_step, w_step);
+            } else if (jcp.im2col_sz) {
                 switch (src_md.data_type()) {
                     case data_type::s8: {
                         if (is_problem_3d)
@@ -276,25 +426,67 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
             const dim_t K = jcp.ks * jcp.ic;
             const dim_t N = h_step * w_step;
             const dim_t LDA = M * jcp.ngroups;
-            const dim_t LDB = jcp.im2col_sz ? N : K * jcp.ngroups;
-            const char *BT = jcp.im2col_sz ? "T" : "N";
+            const bool use_col = legacy || jcp.im2col_sz;
+            const dim_t LDB = use_col ? N : K * jcp.ngroups;
+            const char *BT = use_col ? "T" : "N";
             const int8_t off_a = 0;
             const uint8_t off_b = 0;
             const int32_t off_c = 0;
             const float onef = 1.f, zerof = 0.f;
             const char *__restrict src_od
                     = src + od * jcp.oh * jcp.ow * jcp.ngroups * jcp.ic;
-            st = gemm_s8u8s32("N", BT, jcp.signed_input ? "C" : "F", &M, &N, &K,
+            if (split_legacy) {
+                for (dim_t off = 0; off < K * N; ++off) {
+                    legacy_col_hi[off] = legacy_col[off] & 0x80;
+                    legacy_col[off] &= 0x7f;
+                }
+            }
+            st = gemm_s8u8s32("N", BT,
+                    (jcp.signed_input || with_input_zp) ? "C" : "F", &M, &N, &K,
                     &onef, wei, &LDA, &off_a,
-                    jcp.im2col_sz ? col : (uint8_t *)src_od, &LDB, &off_b,
-                    &zerof, acc, &M, jcp.signed_input ? wei_comp : &off_c);
+                    legacy ? legacy_col.data()
+                           : (jcp.im2col_sz ? col : (uint8_t *)src_od),
+                    &LDB, &off_b, &zerof, acc, &M,
+                    (jcp.signed_input || with_input_zp) ? wei_comp : &off_c);
 
             if (st != status::success) return st;
+            if (split_legacy) {
+                // Apply signed/source compensation only in the first GEMM.
+                // beta=1 can round an intermediate C through f32: instead
+                // merge separate s32 accumulators modulo 2^32 before pp.
+                st = gemm_s8u8s32("N", BT, "F", &M, &N, &K, &onef, wei, &LDA,
+                        &off_a, legacy_col_hi.data(), &LDB, &off_b, &zerof,
+                        legacy_acc_hi.data(), &M, &off_c);
+                if (st != status::success) return st;
+                for (dim_t off = 0; off < M * N; ++off)
+                    acc[off] = static_cast<int32_t>(
+                            static_cast<uint32_t>(acc[off])
+                            + static_cast<uint32_t>(legacy_acc_hi[off]));
+            }
 
-            const auto wei_adj_scale
-                    = (wei_md.extra().flags & memory_extra_flags::scale_adjust)
-                    ? wei_md.extra().scale_adjust
-                    : 1.f;
+            if (legacy) {
+                for (dim_t os = 0; os < N; ++os)
+                    for (dim_t oc = 0; oc < M; ++oc) {
+                        const dim_t goc = g * M + oc;
+                        // output_comp is supplied by the caller: -sum(W * Zs).
+                        // Never recompute/replace it or apply it twice. Weight
+                        // correction is separate: -Zw * sum(S - Zs), including
+                        // the +Zw*Zs cross term for jointly asymmetric inputs.
+                        const dim_t off = os * M + oc;
+                        acc[off] = static_cast<int32_t>(
+                                static_cast<uint32_t>(acc[off])
+                                + static_cast<uint32_t>(border_comp[off]));
+                        float comp = with_input_zp ? source_comp_fraction[oc]
+                                                   : 0.f;
+                        if (weights_zp)
+                            comp -= weights_zp[attr.weights_zero_points_.count_
+                                                            == 1
+                                                    ? 0
+                                                    : goc]
+                                    * centered_sum[os] * wei_adj_scale;
+                        legacy_comp[off] = comp;
+                    }
+            }
 
             if (should_apply_zp_src_comp_outside_pp)
                 apply_zp_src_comp_pad(jcp, g, od, oh, ow, h_step, w_step, acc,
@@ -314,7 +506,8 @@ status_t gemm_x8s8s32x_convolution_fwd_t::execute_forward_thr(const int ithr,
                         1.f / wei_adj_scale, static_cast<int>(g),
                         static_cast<int>(n), _start, _end, zp,
                         post_ops_binary_rhs_arg_vec, dst_base, ctx,
-                        *pd()->dst_md(), chunk_desc);
+                        *pd()->dst_md(), chunk_desc,
+                        legacy ? legacy_comp.data() : nullptr);
             });
         }
         nd_iterator_step(n, jcp.mb, g, jcp.ngroups, ohb, nb_oh, owb, nb_ow);

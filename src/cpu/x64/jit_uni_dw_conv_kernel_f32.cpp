@@ -39,7 +39,8 @@ template <cpu_isa_t isa>
 jit_uni_dw_conv_fwd_kernel_f32_t<isa>::jit_uni_dw_conv_fwd_kernel_f32_t(
         const jit_conv_conf_t &ajcp, const memory_desc_t &dst_md)
     : jit_generator_t(jit_name(), isa), jcp(ajcp) {
-    if (jcp.with_eltwise || jcp.with_binary) {
+    if (jcp.with_eltwise || jcp.with_binary || jcp.with_depthwise
+            || jcp.with_quantization) {
         using namespace binary_injector;
         static constexpr bool preserve_gpr = true;
         static constexpr bool preserve_vmm = false;
@@ -54,11 +55,15 @@ jit_uni_dw_conv_fwd_kernel_f32_t<isa>::jit_uni_dw_conv_fwd_kernel_f32_t(
                 use_exact_tail_scalar_bcast};
         static_params_t static_params {this->param1, rhs_arg_static_params};
 
+        const quantization_injector::static_params_t
+                quantization_static_params {
+                        0, 1, aux_reg_input, aux_reg_kernel};
         postops_injector_
                 = utils::make_unique<injector::jit_uni_postops_injector_t<
                         typename cpu_isa_traits_t<isa>::Vmm>>(
                         // Sum is folded into accumulator initialization.
                         this, jcp.post_ops, static_params,
+                        quantization_static_params,
                         /* inject_sum = */ false);
     }
 }
@@ -282,7 +287,24 @@ void iterate(
 template <cpu_isa_t isa>
 void jit_uni_dw_conv_fwd_kernel_f32_t<isa>::apply_postops(
         const int ur_ch_blocks, const int ur_w, const bool is_ch_tail) {
-    if (this->jcp.with_eltwise || this->jcp.with_binary) {
+    if (jcp.with_eltwise || jcp.with_binary || jcp.with_depthwise
+            || jcp.with_quantization) {
+        // Row kernels own only post-ops after the DW boundary. Their runtime
+        // pointers live on this kernel's stack, independently of the 1x1 stage.
+        const injector_utils::conditional_register_preserve_guard_t guard(
+                jcp.with_depthwise || jcp.with_quantization, this,
+                {aux_reg_input, aux_reg_kernel});
+        std::map<size_t, int> vmm_idx_off;
+        for (int ch = 0; ch < ur_ch_blocks; ++ch)
+            for (int ow = 0; ow < ur_w; ++ow)
+                vmm_idx_off.emplace(get_acc_reg_idx(ch * ur_w + ow),
+                        ch * jcp.ch_block * sizeof(float));
+        const depthwise_injector::dynamic_params_t ddp {0, 1, aux_reg_input,
+                aux_reg_kernel, ptr[param1 + GET_OFF(oc_off)], vmm_idx_off, rsp,
+                static_cast<int>(guard.stack_space_occupied())};
+        const quantization_injector::dynamic_params_t qdp {
+                ptr[param1 + GET_OFF(oc_off)], vmm_idx_off, jcp.dst_dt, rsp,
+                static_cast<int>(guard.stack_space_occupied())};
         const int repeats = max_repeats();
         injector_utils::vmm_index_set_t vmm_idxs;
         if (jcp.with_binary) {
@@ -330,16 +352,16 @@ void jit_uni_dw_conv_fwd_kernel_f32_t<isa>::apply_postops(
                 cmp(reg_tmp, jcp.nb_ch_blocking * jcp.ch_block);
                 jge(postops_no_tail, T_NEAR);
                 postops_injector_->compute_vector_range(
-                        vmm_idxs, rhs_arg_params_tail);
+                        vmm_idxs, rhs_arg_params_tail, ddp, qdp);
                 jmp(postops_done, T_NEAR);
                 L(postops_no_tail);
             } else if (is_ch_tail) {
                 postops_injector_->compute_vector_range(
-                        vmm_idxs, rhs_arg_params_tail);
+                        vmm_idxs, rhs_arg_params_tail, ddp, qdp);
             }
             if (!is_ch_tail) {
                 postops_injector_->compute_vector_range(
-                        vmm_idxs, rhs_arg_params);
+                        vmm_idxs, rhs_arg_params, ddp, qdp);
                 L(postops_done);
             }
         } else {
@@ -348,7 +370,8 @@ void jit_uni_dw_conv_fwd_kernel_f32_t<isa>::apply_postops(
                 vmm_idxs.emplace(get_acc_reg_idx(
                         r * ur_ch_blocks * ur_w + ch * ur_w + ow));
             });
-            postops_injector_->compute_vector_range(vmm_idxs);
+            postops_injector_->compute_vector_range(vmm_idxs,
+                    binary_injector::rhs_arg_dynamic_params_t(), ddp, qdp);
         }
     }
 }
@@ -577,6 +600,10 @@ void jit_uni_dw_conv_fwd_kernel_f32_t<isa>::ow_loop(int ur_ch_blocks) {
 template <cpu_isa_t isa>
 void jit_uni_dw_conv_fwd_kernel_f32_t<isa>::generate() {
     this->preamble();
+    if (jcp.with_depthwise || jcp.with_quantization)
+        postops_injector_->push_post_ops_data_on_stack(param1,
+                GET_OFF(post_ops_binary_rhs_arg_vec), aux_reg_input,
+                aux_reg_kernel);
 
     if (jcp.is_fused_conv) {
         mov(reg_input_buffer_ptr, ptr[this->param1 + GET_OFF(src)]);
@@ -638,6 +665,8 @@ void jit_uni_dw_conv_fwd_kernel_f32_t<isa>::generate() {
         L(exit_label);
     }
 
+    if (jcp.with_depthwise || jcp.with_quantization)
+        postops_injector_->reset_stack_pointer();
     this->postamble();
 
     if (jcp.with_eltwise)

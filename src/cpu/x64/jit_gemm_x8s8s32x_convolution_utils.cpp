@@ -45,7 +45,8 @@ struct jit_pp_ker_t : pp_ker_t, public jit_generator_t {
             const zero_point_call_params_t &zp,
             const void *post_ops_binary_rhs_arg_vec, const void *dst_orig,
             const exec_ctx_t & /* ctx */, const memory_desc_t & /* dst_md */,
-            const single_gemm_conv_chunk_desc_t &) const override;
+            const single_gemm_conv_chunk_desc_t &,
+            const float *legacy_comp) const override;
 
 private:
     void apply_postops(
@@ -68,6 +69,7 @@ private:
     struct ker_args_t {
         char *dst;
         const acc_data_t *acc;
+        const float *legacy_comp;
         const char *bias;
         const float *scales;
         float dst_scale;
@@ -94,6 +96,8 @@ private:
     std::unique_ptr<injector::jit_uni_postops_injector_t<Xbyak::Zmm>>
             postops_injector_;
 
+    const bool with_legacy_comp_;
+    const Xbyak::Reg64 &reg_legacy_comp_ = r15;
     int number_of_reserved_zmm_regs_;
     const dim_t bias_data_type_size_;
     const dim_t dst_data_type_size_;
@@ -142,6 +146,8 @@ jit_pp_ker_t::jit_pp_ker_t(
         const convolution_pd_t *pd, const conv_gemm_conf_t &jcp)
     : pp_ker_t(pd, jcp)
     , jit_generator_t(jit_name(), avx512_core)
+    , with_legacy_comp_(!pd->attr()->input_zero_points_.has_default_values()
+              || !pd->attr()->weights_zero_points_.has_default_values())
     , number_of_reserved_zmm_regs_(0)
     , bias_data_type_size_(jcp.bias_data_type != data_type::undef
                       ? types::data_type_size(jcp.bias_data_type)
@@ -208,7 +214,8 @@ void jit_pp_ker_t::operator()(void *void_dst, const acc_data_t *acc,
         const zero_point_call_params_t &zp,
         const void *post_ops_binary_rhs_arg_vec, const void *dst_orig,
         const exec_ctx_t & /* ctx */, const memory_desc_t & /* dst_md */,
-        const single_gemm_conv_chunk_desc_t &chunk_desc) const {
+        const single_gemm_conv_chunk_desc_t &chunk_desc,
+        const float *legacy_comp) const {
 
     if (end <= start) return;
 
@@ -222,6 +229,7 @@ void jit_pp_ker_t::operator()(void *void_dst, const acc_data_t *acc,
     const dim_t dst_os_stride = jcp_.dst_os_stride;
     const dim_t scale_idx_mult = jcp_.scale_idx_mult;
     args.acc = acc + start_dim;
+    args.legacy_comp = legacy_comp ? legacy_comp + start_dim : nullptr;
     args.dst = dst
             + (os_offset * dst_os_stride + oc_offset) * dst_data_type_size_;
 
@@ -367,6 +375,8 @@ void jit_pp_ker_t::generate() {
 #define PARAM_OFF(x) offsetof(ker_args_t, x)
     mov(reg_dst_, ptr[reg_param_ + PARAM_OFF(dst)]);
     mov(reg_acc_, ptr[reg_param_ + PARAM_OFF(acc)]);
+    if (with_legacy_comp_)
+        mov(reg_legacy_comp_, ptr[reg_param_ + PARAM_OFF(legacy_comp)]);
     mov(reg_bias_, ptr[reg_param_ + PARAM_OFF(bias)]);
     mov(reg_scales_, ptr[reg_param_ + PARAM_OFF(scales)]);
     mov(reg_len_, ptr[reg_param_ + PARAM_OFF(len)]);
@@ -438,6 +448,10 @@ void jit_pp_ker_t::generate() {
             vcvtdq2ps(vreg_dst_masked, acc_addr);
         }
 
+        if (with_legacy_comp_)
+            vaddps(vreg_dst_masked, vreg_dst,
+                    ptr[reg_legacy_comp_ + offset * sizeof(float)]);
+
         if (jcp_.signed_input)
             vmulps(vreg_dst_masked, vreg_dst, vreg_signed_scale_);
 
@@ -488,6 +502,7 @@ void jit_pp_ker_t::generate() {
             = [&](const dim_t offset, const dim_t binary_offset) {
         add(reg_dst_, offset * dst_data_type_size_);
         add(reg_acc_, offset * static_cast<dim_t>(sizeof(acc_data_t)));
+        if (with_legacy_comp_) add(reg_legacy_comp_, offset * sizeof(float));
         if (jcp_.scale_idx_mult) {
             assert(jcp_.scale_idx_mult == 1);
             add(reg_scales_, offset * static_cast<dim_t>(sizeof(float)));
@@ -512,6 +527,9 @@ void jit_pp_ker_t::generate() {
         lea(reg_dst_,
                 ptr[reg_dst_ + offset * static_cast<int>(dst_data_type_size_)]);
         lea(reg_acc_, ptr[reg_acc_ + offset * sizeof(acc_data_t)]);
+        if (with_legacy_comp_)
+            lea(reg_legacy_comp_,
+                    ptr[reg_legacy_comp_ + offset * sizeof(float)]);
         if (jcp_.scale_idx_mult) {
             assert(jcp_.scale_idx_mult == 1);
             lea(reg_scales_, ptr[reg_scales_ + offset * sizeof(float)]);

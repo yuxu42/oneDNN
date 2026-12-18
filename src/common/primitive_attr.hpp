@@ -456,6 +456,9 @@ struct dnnl_post_ops {
             dnnl::impl::data_type_t in_dt;
         };
 
+        // Disambiguate the two convolution post-op payloads. Legacy geometry
+        // must never be interpreted as the upstream square-kernel descriptor.
+        bool is_legacy_dw = false;
         dnnl::impl::primitive_kind_t kind
                 = dnnl::impl::primitive_kind::undefined;
         union {
@@ -554,19 +557,21 @@ struct dnnl_post_ops {
                             && sum.dt == rhs.sum.dt;
                     break;
                 case primitive_kind::convolution:
-                    // todo: [antonvor] uncomment when new behavior of dw convolution fusing from oneDNN 1.6 will be supported
-                    // // Depthwise Only
-                    // ret = depthwise_conv.kernel == rhs.depthwise_conv.kernel
-                    //         && depthwise_conv.stride
-                    //                 == rhs.depthwise_conv.stride
-                    //         && depthwise_conv.padding
-                    //                 == rhs.depthwise_conv.padding
-                    //         && depthwise_conv.wei_dt
-                    //                 == rhs.depthwise_conv.wei_dt
-                    //         && depthwise_conv.bias_dt
-                    //                 == rhs.depthwise_conv.bias_dt
-                    //         && depthwise_conv.dst_dt
-                    //                 == rhs.depthwise_conv.dst_dt;
+                    if (is_legacy_dw != rhs.is_legacy_dw) return false;
+                    if (!is_legacy_dw) {
+                        ret = depthwise_conv.kernel == rhs.depthwise_conv.kernel
+                                && depthwise_conv.stride
+                                        == rhs.depthwise_conv.stride
+                                && depthwise_conv.padding
+                                        == rhs.depthwise_conv.padding
+                                && depthwise_conv.wei_dt
+                                        == rhs.depthwise_conv.wei_dt
+                                && depthwise_conv.bias_dt
+                                        == rhs.depthwise_conv.bias_dt
+                                && depthwise_conv.dst_dt
+                                        == rhs.depthwise_conv.dst_dt;
+                        break;
+                    }
                     ret = depthwise_conv_old.in_h == rhs.depthwise_conv_old.in_h
                             && depthwise_conv_old.in_w
                                     == rhs.depthwise_conv_old.in_w
