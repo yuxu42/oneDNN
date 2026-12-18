@@ -222,6 +222,10 @@ int brgemm_matmul_base_t::pd_t::get_brg_kernel_idx(bool is_bs_tail,
 
 status_t brgemm_matmul_base_t::pd_t::init(
         const engine_t *engine, cpu_isa_t isa) {
+    // Tiny K-group 4 admission is explicitly reference-only: copy-B kernels
+    // have not been verified for independent quant entries within a K16 block.
+    VDISPATCH_MATMUL(!matmul_tiny_woq_group4_supported(*desc(), *attr()),
+            VERBOSE_UNSUPPORTED_ATTR);
     const auto src_dt = src_md_.data_type;
     const auto dst_dt = dst_md_.data_type;
     // [FORK] u2 / u3 weights and f4_e2m1 weights with an xf16 source are

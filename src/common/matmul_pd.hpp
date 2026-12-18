@@ -59,6 +59,12 @@ status_t create_matmul_pd(std::shared_ptr<primitive_desc_t> &matmul_pd,
         matmul_reduce_kind_t reduce_kind = matmul_reduce_kind::undef,
         data_type_t acc_dt = data_type::undef);
 
+// Bounded CPU reference fallback for tiny decompression with K-group 4.
+// Optimized implementations must decline this configuration until their copy-B
+// kernels are verified to load quantization entries at this granularity.
+bool matmul_tiny_woq_group4_supported(
+        const matmul_desc_t &desc, const primitive_attr_t &attr);
+
 // NOLINTBEGIN(google-default-arguments)
 struct matmul_pd_t : public primitive_desc_t {
     static constexpr auto base_pkind = primitive_kind::matmul;

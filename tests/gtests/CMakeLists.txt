@@ -87,6 +87,7 @@ file(GLOB PRIM_TEST_CASES_SRC
                               test_deconvolution.cpp
                               test_binary.cpp
                               test_matmul.cpp
+                               test_matmul_group4.cpp
                               test_resampling.cpp
                               test_reduction.cpp
                               test_softmax.cpp
@@ -177,6 +178,7 @@ endif()
 set_source_files_properties(
             test_cross_engine_reorder.cpp
             test_comparison_operators.cpp
+            test_matmul_group4.cpp
             PROPERTIES NO_ENGINE_PARAM true)
 
 function(register_gtest exe src)
