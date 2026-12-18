@@ -419,6 +419,73 @@ status_t grouped_matmul_attr_check(
 }
 #endif // DNNL_EXPERIMENTAL_GROUPED_MEMORY
 
+} // namespace
+
+bool dnnl::impl::matmul_tiny_woq_group4_supported(
+        const matmul_desc_t &desc, const primitive_attr_t &attr) {
+    using namespace data_type;
+    const auto &src = desc.src_desc;
+    const auto &wei = desc.weights_desc;
+    const auto &dst = desc.dst_desc;
+    const int ndims = src.ndims;
+    if (!utils::one_of(ndims, 2, 3) || wei.ndims != ndims
+            || dst.ndims != ndims)
+        return false;
+    if (ndims == 3
+            && (src.dims[0] != 1 || wei.dims[0] != 1 || dst.dims[0] != 1))
+        return false;
+    if (!utils::one_of(src.data_type, f32, bf16, f16)
+            || !utils::one_of(wei.data_type, u8, s8, u4, s4)
+            || !utils::one_of(dst.data_type, src.data_type, f32)
+            || !attr.fpmath_.apply_to_int_
+            || !attr.mayiconvert(wei.data_type, src.data_type))
+        return false;
+    // The weights, not the token count, bound this scalar fallback. Static M
+    // also covers OV's shape-agnostic dummy descriptors without enabling large B.
+    if (src.dims[ndims - 2] <= 0
+            || wei.dims[ndims - 2] != 16
+            || !utils::one_of(wei.dims[ndims - 1], 2, 32))
+        return false;
+    // Accept any (resolved to plain by ref) and dense unblocked layouts only.
+    // Do not broaden the packed-weight or submemory contract in this increment.
+    for (const auto *md : {&src, &wei, &dst}) {
+        const memory_desc_wrapper mdw(md);
+        if (md->format_kind != format_kind::any
+                && (md->format_kind != format_kind::blocked
+                        || mdw.has_runtime_dims_or_strides() || !mdw.is_plain_dense()
+                        || md->format_desc.blocking.inner_nblks != 0
+                        || md->offset0 != 0))
+            return false;
+    }
+    const auto &sc = attr.scales_;
+    const auto &zp = attr.zero_points_;
+    const int mask = (1 << (ndims - 2)) | (1 << (ndims - 1));
+    auto mask_ok = [&](int m) {
+        return m == mask || (ndims == 3 && m == (mask | 1));
+    };
+    if (!sc.has_default_values(DNNL_ARG_SRC)
+            || !sc.has_default_values(DNNL_ARG_DST)
+            || !zp.has_default_values(DNNL_ARG_SRC)
+            || !zp.has_default_values(DNNL_ARG_DST)
+            || sc.has_default_values(DNNL_ARG_WEIGHTS)
+            || !mask_ok(sc.get_mask(DNNL_ARG_WEIGHTS))
+            || sc.get_group(DNNL_ARG_WEIGHTS, -2) != 4
+            || sc.get_group(DNNL_ARG_WEIGHTS, -1) != 1
+            || !utils::one_of(sc.get_data_type(DNNL_ARG_WEIGHTS), f32, f16)
+            || sc.get_quantization_mode(DNNL_ARG_WEIGHTS)
+                    != quantization_mode::static_sazp)
+        return false;
+    return zp.has_default_values(DNNL_ARG_WEIGHTS)
+            || (mask_ok(zp.get_mask(DNNL_ARG_WEIGHTS))
+                    && zp.get_group(DNNL_ARG_WEIGHTS, -2) == 4
+                    && zp.get_group(DNNL_ARG_WEIGHTS, -1) == 1
+                    && utils::one_of(
+                            zp.get_data_type(DNNL_ARG_WEIGHTS), s32, u8)
+                    && zp.get_quantization_mode(DNNL_ARG_WEIGHTS)
+                            == quantization_mode::static_sazp);
+}
+
+namespace {
 status_t matmul_attr_check(const matmul_desc_t &desc, const engine_t *engine,
         const primitive_attr_t *attr) {
     using smask_t = primitive_attr_t::skip_mask_t;
@@ -490,6 +557,8 @@ status_t matmul_attr_check(const matmul_desc_t &desc, const engine_t *engine,
     const dim_t K = desc.weights_desc.dims[k_idx_wei];
     const dim_t N = desc.weights_desc.dims[n_idx];
     const dim_t M = desc.src_desc.dims[m_idx];
+    const bool tiny_group4_ref = engine->kind() == engine_kind::cpu
+            && matmul_tiny_woq_group4_supported(desc, *attr);
 
     assert(ndims_src >= 2);
     assert(ndims_wei >= 2);
@@ -592,7 +661,7 @@ status_t matmul_attr_check(const matmul_desc_t &desc, const engine_t *engine,
             // multiple of 16.
             VCHECK_MATMUL_UNIMPL(
                     IMPLICATION(wei_scale_group_k > 1 && wei_scale_group_k < K,
-                            wei_scale_group_k % 16 == 0),
+                            wei_scale_group_k % 16 == 0 || tiny_group4_ref),
                     VERBOSE_UNSUPPORTED_SCALES_CFG);
             VCHECK_MATMUL_UNIMPL(
                     IMPLICATION(wei_scale_group_n > 1 && wei_scale_group_n < N,
@@ -773,7 +842,7 @@ status_t matmul_attr_check(const matmul_desc_t &desc, const engine_t *engine,
             // multiple of 16.
             VCHECK_MATMUL_UNIMPL(
                     IMPLICATION(wei_zp_group_k > 1 && wei_zp_group_k < K,
-                            wei_zp_group_k % 16 == 0),
+                            wei_zp_group_k % 16 == 0 || tiny_group4_ref),
                     VERBOSE_UNSUPPORTED_ZP_CFG);
             VCHECK_MATMUL_UNIMPL(
                     IMPLICATION(wei_zp_group_n > 1 && wei_zp_group_n < N,
